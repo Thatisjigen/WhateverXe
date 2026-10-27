@@ -57,6 +57,7 @@ struct Power {
  struct {struct {bool faulted{};}state;}bridge;
  Display13DBUF::State dbuf;Display13WM::Latency latency;Pipe pipe[3];
 }display13FBPower;
+static uint64_t display13LineTimePixel(void*,void*,uint64_t hz){return hz;}
 struct IORegistryEntry {
  std::map<std::string,std::vector<uint8_t>> records;
  static IORegistryEntry *getRegistryRoot(){static IORegistryEntry root;return &root;}
