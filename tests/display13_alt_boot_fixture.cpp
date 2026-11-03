@@ -153,10 +153,11 @@ struct KernelPatcher {
  std::map<std::string,uintptr_t> symbols;
  std::map<uintptr_t,uintptr_t> routes;
  unsigned fail=0;
- template<class T=uintptr_t>T solveSymbol(size_t,const char *s,uintptr_t base,size_t){return base+symbols.at(s);}
+ template<class T=uintptr_t>T solveSymbol(size_t,const char *s,uintptr_t base=0,size_t=0){auto it=symbols.find(s);return it==symbols.end()?0:base+it->second;}
  bool routeMultipleShort(size_t,RouteRequest *r,size_t n,uintptr_t base,size_t) {
   for(size_t i=0;i<n;++i){
-   auto off=symbols.at(r[i].name);if(fail==off)return false;
+   auto it=symbols.find(r[i].name);if(it==symbols.end())return false;
+   auto off=it->second;if(fail==off)return false;
    assert(!routes.count(off));routes[off]=r[i].callback;r[i].original=base+off;
   }
   return true;
@@ -313,6 +314,8 @@ struct XE {
  C::Mask display13Available()const;
  bool display13PortReady(unsigned,bool=false)const;
  static bool altModeRejected(void *,bool allowStop=false);
+ uintptr_t orgDisplay13DPCDInfo=0;
+ static uint32_t wrapDisplay13DPCDInfo(void*,void*){return 0;}
  static unsigned wrapAltSetupBoot(void*);
  static unsigned wrapAltSetDisplay(void*,int,int);
  static unsigned wrapAltLogicalBuffer(void*);
