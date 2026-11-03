@@ -371,6 +371,8 @@ struct XE {
 } state,*callbackXE=&state;
 static bool display13CoreSaved,display13CoreBootValid,display13SleepIRQOff;
 static uint32_t display13CoreBoot[20];
+static void display13TCReleaseArm(){}
+static void display13TCReleaseSetup(){}
 static uint32_t display13CoreRead(IOMemoryMap*,uint32_t (&v)[20]){for(auto &x:v)x=0;return UINT32_MAX;}
 static bool display13CoreValid(uint32_t){return false;}
 // METHODS
