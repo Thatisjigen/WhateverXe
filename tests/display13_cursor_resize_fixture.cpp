@@ -51,11 +51,12 @@ struct Pipe {IOService *memoryFramebuffer{};uint64_t watermarkClockHz{};Display1
 };
 struct Power {
  Display13Transcoder::Bindings transcoders;uint64_t wmGeometryScratch[64]{};
- void *access{};struct {uint64_t nativeHz(){return 800000000;}} clock;
+ void *access{};
  int *lock{};IOService *controller{};Map *map{};
  bool engineEnabled{},clockFaulted{},memoryFaulted{},watermarkFaulted{};
  struct {struct {bool faulted{};}state;}bridge;
  Display13DBUF::State dbuf;Display13WM::Latency latency;Pipe pipe[3];
+ struct {uint64_t nativeHz() const {return 800000000;}} clock;
 }display13FBPower;
 static uint64_t display13LineTimePixel(void*,void*,uint64_t hz){return hz;}
 struct IORegistryEntry {
