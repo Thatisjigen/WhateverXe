@@ -314,10 +314,11 @@ struct XE {
  C::Mask display13Available()const;
  bool display13PortReady(unsigned,bool=false)const;
  static bool altModeRejected(void *,bool allowStop=false);
- uintptr_t orgDisplay13DPCDInfo=0,orgDisplay13FBModeInfo=0,orgDisplay13FBPixelInfo=0;
+ uintptr_t orgDisplay13DPCDInfo=0,orgDisplay13FBModeInfo=0,orgDisplay13FBPixelInfo=0,orgDisplay13PlaneUpdate=0;
  static uint32_t wrapDisplay13DPCDInfo(void*,void*){return 0;}
  static uint32_t wrapDisplay13FBModeInfo(void*,uint32_t,void*){return 0;}
  static uint32_t wrapDisplay13FBPixelInfo(void*,uint32_t,uint32_t,void*){return 0;}
+ static uint32_t wrapDisplay13PlaneUpdate(void*,void*,void*){return 0;}
  static unsigned wrapAltSetupBoot(void*);
  static unsigned wrapAltSetDisplay(void*,int,int);
  static unsigned wrapAltLogicalBuffer(void*);
@@ -377,6 +378,9 @@ static void display13TCReleaseArm(){}
 static void display13TCReleaseSetup(){}
 static uint32_t display13CoreRead(IOMemoryMap*,uint32_t (&v)[20]){for(auto &x:v)x=0;return UINT32_MAX;}
 static bool display13CoreValid(uint32_t){return false;}
+static void *display13PlaneWatchCall;
+static void display13PlaneWatch(void*,void*){}
+static void *thread_call_allocate(void(*)(void*,void*),void*){static int dummy;return &dummy;}
 // METHODS
 Fixture *fixture;
 void *lookup(void *port){assert(port==fixture->port);return fixture->path;}
