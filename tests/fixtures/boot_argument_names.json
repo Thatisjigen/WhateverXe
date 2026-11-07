@@ -178,5 +178,6 @@
   "-wex-no-s0-csb-resync": [
     "-wex-tgl-s0-csb-resync"
   ],
+  "-wex-adln-ctx-invalidate": [],
   "-wex-no-edp": []
 }
