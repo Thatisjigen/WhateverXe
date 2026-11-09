@@ -366,6 +366,7 @@ struct XE {
   // BOOTSTRAP
  }
 } state,*callbackXE=&state;
+static bool display13SleepIRQOff;
 // METHODS
 Fixture *fixture;
 void *lookup(void *port){assert(port==fixture->port);return fixture->path;}
