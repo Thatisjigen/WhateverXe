@@ -182,5 +182,6 @@
     "-wex-adln-ctx-invalidate"
   ],
   "-wex-no-reset-notify": [],
+  "-wex-no-reset-skip": [],
   "-wex-no-edp": []
 }
