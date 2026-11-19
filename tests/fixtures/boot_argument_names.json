@@ -194,5 +194,6 @@
   "-wex-native-max-threads": [],
   "-wex-native-addc": [],
   "-wex-native-barrier-flag": [],
+  "-wex-native-hevc-teardown": [],
   "-wex-no-edp": []
 }
