@@ -640,7 +640,7 @@ uintptr_t tglCPSRestoreOriginal {},tglCPSRestoreCaller {};
 static bool tglContextCacheEnabled,tglContextAuxInvalidate;
 // Linux's render-engine workarounds for Xe-LP that the per-context batch (tglCPSPrepare) rewrites on every context
 // restore: the thread-dispatch ones on every family, the semaphore idle message where Linux applies it.
-static bool tglEngineWorkarounds,tglEngineSemaphoreIdle,tglEngineSemaphoreIdleCompute;
+static bool tglEngineWorkarounds,tglEngineSemaphoreIdle,tglEngineSemaphoreIdleCompute,tglContextHiZSampler;
 static uintptr_t tglContextCacheInitOriginal;
 static bool tglAlderLakeNGoldenRestore(void *context);
 static void adlnCaptureOwnedGolden(void *context);
@@ -692,11 +692,19 @@ static bool tglCPSPrepare(void *owner) {
  // The donor has all but the first in its engine start code, each behind a bit of the workaround mask that
  // processTGLAccelerator completes for Alder and Raptor Lake. An engine reset clears the engine's registers, and
  // neither the donor's restore list nor gpuResetRCSRegisters has ROW_CHICKEN4 or RING_PSMI_CTL.
- uint32_t batch[20] {0,0x11000005,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000};
+ // Two more that Linux sets on every Xe-LP render context (i915 gen12_ctx_workarounds_init and
+ // rcs_engine_wa_init, xe lrc_was and engine_was), unless -wex-no-ctx-hiz-wa:
+ //   Wa_1806527549, HIZ_CHICKEN bit 13: no HiZ depth-test optimisation for the LE and GE functions. The donor
+ //   never writes the register;
+ //   Wa_1406941453, SAMPLER_MODE bit 15 (ENABLE_SMALLPL). The donor sets it by MMIO when the engine starts, behind
+ //   bit 17 of its workaround mask; the register travels with the render context, so an image saved before that
+ //   write would bring it back clear. In the load it is in every context, after every restore.
+ uint32_t batch[24] {0,0x11000005,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000};
  unsigned words=8;
  if(tglEngineWorkarounds) {
   batch[7]=0x41004100;batch[words++]=0xE48C;batch[words++]=0x02000200;
   batch[words++]=0x7300;batch[words++]=0x00400040;
+  if(tglContextHiZSampler) {batch[words++]=0x7018;batch[words++]=0x20002000;batch[words++]=0xE18C;batch[words++]=0x80008000;}
   if(tglEngineSemaphoreIdle) {batch[words++]=0x2050;batch[words++]=0x10801080;}
   if(tglEngineSemaphoreIdleCompute) {batch[words++]=0x1A050;batch[words++]=0x10801080;}
   batch[1]=0x11000000|(words-3); // MI_LOAD_REGISTER_IMM length: two dwords per register, minus one
@@ -15097,6 +15105,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// leaves ROW_CHICKEN2 bit 8, ROW_CHICKEN4 bit 9 and RING_PSMI_CTL bits 7 and 12 clear.
 			// -wex-no-engine-wa keeps the donor's values.
 			tglEngineWorkarounds=cpsOK && xeProfile.family!=XELP::Family::Unknown && !checkKernelArgument("-wex-no-engine-wa");
+			tglContextHiZSampler=tglEngineWorkarounds && !checkKernelArgument("-wex-no-ctx-hiz-wa");
 			tglEngineSemaphoreIdle=tglEngineWorkarounds && xeProfile.family!=XELP::Family::AlderLakeS &&
 				xeProfile.family!=XELP::Family::RaptorLakeS;
 			// The second render ring is in use outside Tiger Lake only with -wex-parallel-compute; on Tiger Lake
