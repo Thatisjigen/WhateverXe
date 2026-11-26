@@ -314,8 +314,10 @@ struct XE {
  C::Mask display13Available()const;
  bool display13PortReady(unsigned,bool=false)const;
  static bool altModeRejected(void *,bool allowStop=false);
- uintptr_t orgDisplay13DPCDInfo=0;
+ uintptr_t orgDisplay13DPCDInfo=0,orgDisplay13FBModeInfo=0,orgDisplay13FBPixelInfo=0;
  static uint32_t wrapDisplay13DPCDInfo(void*,void*){return 0;}
+ static uint32_t wrapDisplay13FBModeInfo(void*,uint32_t,void*){return 0;}
+ static uint32_t wrapDisplay13FBPixelInfo(void*,uint32_t,uint32_t,void*){return 0;}
  static unsigned wrapAltSetupBoot(void*);
  static unsigned wrapAltSetDisplay(void*,int,int);
  static unsigned wrapAltLogicalBuffer(void*);
