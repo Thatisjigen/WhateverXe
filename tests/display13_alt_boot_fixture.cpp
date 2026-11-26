@@ -144,6 +144,7 @@ unsigned linkRead(unsigned,unsigned);
 // INSPECT
 
 struct KernelPatcher {
+ static constexpr size_t KernelID=0;
  enum class Error {NoError};
  struct RouteRequest {
   const char *name;uintptr_t callback;uintptr_t &original;
@@ -162,7 +163,7 @@ struct KernelPatcher {
   }
   return true;
  }
- bool routeMultiple(size_t i,RouteRequest *r,size_t n,uintptr_t b,size_t z){return routeMultipleShort(i,r,n,b,z);}
+ bool routeMultiple(size_t i,RouteRequest *r,size_t n,uintptr_t b=0,size_t z=0){return routeMultipleShort(i,r,n,b,z);}
  void applyLookupPatch(LookupPatch *p,uint8_t *where,size_t n){
   assert(n>p->size && !memcmp(where,p->before,p->size));
   if(fail!=1)memcpy(where,p->after,p->size);
@@ -372,7 +373,7 @@ struct XE {
   // BOOTSTRAP
  }
 } state,*callbackXE=&state;
-static bool display13CoreSaved,display13CoreBootValid,display13SleepIRQOff;
+static bool display13CoreSaved,display13CoreBootValid,hdrRegsChained,display13SleepIRQOff;
 static uint32_t display13CoreBoot[20];
 static void display13TCReleaseArm(){}
 static void display13TCReleaseSetup(){}
@@ -381,6 +382,13 @@ static bool display13CoreValid(uint32_t){return false;}
 static void *display13PlaneWatchCall;
 static void display13PlaneWatch(void*,void*){}
 static void *thread_call_allocate(void(*)(void*,void*),void*){static int dummy;return &dummy;}
+static bool hdrRangeNeedsComplete(bool need,void*,const void*){return need;}
+static int hdrDIPSerialize=0;
+static uintptr_t orgHDRValidateTiming,orgHDRSetupTiming,orgHDRRegsNeedUpdate,hdrEnableDRM,hdrSGXSelfPid,hdrSGXSelfName,orgHDRLeaf7Names;
+static void wrapHDRValidateTiming(){} static void wrapHDRSetupTiming(){} static void wrapHDRRegsNeedUpdate(){} static void wrapHDRLeaf7Names(){}
+enum {HDRSGXAlways=1,HDRSGXFramebuffer=2};
+static unsigned hdrSGXMode=0,hdrSGXFramebuffer=0;
+static bool PE_parse_boot_argn(const char*,void*,int){return false;}
 // METHODS
 Fixture *fixture;
 void *lookup(void *port){assert(port==fixture->port);return fixture->path;}
