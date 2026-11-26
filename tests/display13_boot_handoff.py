@@ -115,6 +115,8 @@ Display13FBMemory::Readout display13FBInspectMemory(IOService*){return memoryRes
 void adlnFault(bool&f,unsigned){f=true;}
 void display13FBPowerRecord(uint64_t*,unsigned,unsigned,const Display13Power::Result&){}
 void adlnPublishPowerRecord(const char*,uint64_t*){}
+static bool hdrRegsChained;
+static bool hdrRangeNeedsComplete(bool need,void*,const void*){return need;}
 '''
 base=base.replace('static bool display13StopTranscoder(void*){assert(false);return false;}',
                   'static bool display13StopTranscoder(void*);')
