@@ -13460,10 +13460,44 @@ static volatile uint32_t gpuResetSnapshots,gpuResetRestores;
 static mach_vm_address_t gpuResetOrgEventTimeout;
 static uint32_t gpuResetTimeoutSeen[64];
 static uint8_t gpuResetTimeoutStrikes[64];
+// The same can happen with no reset at all: work that reached the ring never reports completion, its
+// waiter times out every few seconds, and every time the native eventTimeout finds no channel. The
+// waiter, often a process being torn down, then holds locks WindowServer needs for good. The native
+// function finds no channel in two cases: while the stamp's engine still makes progress (it polls the
+// engine for up to 2.5 s and returns as soon as it moves), and when the engine has not moved in that
+// time and runs nothing it could restart. Only the second says the work is lost. So, with no recovery
+// this boot, a stamp still behind the value issued to its ring and unchanged across three of these slow
+// answers, over at least 10 s, is completed to that value as after a recovery. IOAccel's stamp table
+// points into the ring's stamp page: 64 bytes a stamp, done at +0, issued at +8. Event 22: argument =
+// index | the stamp it had reached << 32, result = the value written.
+static uint32_t gpuStallSeen[64];
+static uint8_t gpuStallStrikes[64];
+static uint64_t gpuStallSince[64];
+static void gpuStallCheck(void *machine,int index,uint64_t channel,uint64_t start) {
+ if(index<0 || index>=int(arrsize(gpuStallSeen)))return;
+ if(channel) {gpuStallStrikes[index]=0;return;}
+ uint64_t end,took,now;clock_get_uptime(&end);
+ absolutetime_to_nanoseconds(end-start,&took);absolutetime_to_nanoseconds(end,&now);
+ if(took<2000000000ULL)return;
+ auto m=static_cast<uint8_t *>(machine);
+ auto table=*reinterpret_cast<volatile uint32_t *const *const *>(m+0x28);
+ if(index>=*reinterpret_cast<const int32_t *>(m+0x30) || !table || !table[index])return;
+ auto slot=table[index];
+ const uint32_t done=slot[0],issued=slot[2];
+ if(int32_t(issued-done)<=0) {gpuStallStrikes[index]=0;return;}
+ if(done!=gpuStallSeen[index] || !gpuStallStrikes[index]) {
+  gpuStallSeen[index]=done;gpuStallStrikes[index]=1;gpuStallSince[index]=now;return;
+ }
+ if(gpuStallStrikes[index]<3)++gpuStallStrikes[index];
+ if(gpuStallStrikes[index]<3 || now-gpuStallSince[index]<10000000000ULL)return;
+ slot[0]=issued;gpuStallStrikes[index]=0;
+ __atomic_fetch_add(&gpuResetStampForced,1,__ATOMIC_RELAXED);gpuWatchNote(GPUWatchCompleted);
+ gpuResetTrace(22,machine,uint64_t(uint32_t(index))|(uint64_t(done)<<32),issued);
+}
 static uint64_t gpuResetEventTimeout(void *machine,int index) {
  auto base=__atomic_load_n(&gpuResetStampBase,__ATOMIC_ACQUIRE);
- if(base && index>=0 && index<int(arrsize(gpuResetTimeoutSeen)) &&
-    __atomic_load_n(&gpuResetRestores,__ATOMIC_ACQUIRE)) {
+ const bool recovered=base && __atomic_load_n(&gpuResetRestores,__ATOMIC_ACQUIRE);
+ if(recovered && index>=0 && index<int(arrsize(gpuResetTimeoutSeen))) {
   auto slot=reinterpret_cast<volatile uint32_t *>(base+index*64);
   const uint32_t done=slot[0],issued=slot[2];
   if(int32_t(issued-done)<=0) gpuResetTimeoutStrikes[index]=0;
@@ -13496,7 +13530,9 @@ static uint64_t gpuResetEventTimeout(void *machine,int index) {
    }
   }
  }
+ uint64_t start;clock_get_uptime(&start);
  const auto channel=FunctionCast(gpuResetEventTimeout,gpuResetOrgEventTimeout)(machine,index);
+ if(!recovered)gpuStallCheck(machine,index,channel,start);
  gpuWatchRequest(machine,index,channel);
  return channel;
 }
