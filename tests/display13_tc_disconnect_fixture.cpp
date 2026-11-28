@@ -9,6 +9,9 @@
 #include <vector>
 #include <new>
 using namespace Display13TC;
+#ifndef kIOReturnNotReady
+#define kIOReturnNotReady 0xe00002d8U
+#endif
 struct OSObject {alignas(8) uint8_t bytes[0x700]{};int refs=1;void retain(){++refs;}void release(){assert(refs>0);--refs;}const OSObject*getMetaClass(){return this;}unsigned getClassSize()const{return sizeof(bytes);}};
 struct IOWorkLoop {} workLoop;
 bool inGate=true;bool workLoopInGate(const IOWorkLoop*){return inGate;}
@@ -47,13 +50,14 @@ bool locked=false;void IOLockLock(void*){assert(!locked);locked=true;}void IOLoc
 void adlnFault(bool&fault,unsigned){fault=true;}
 #define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
 struct XE {
- Display13OutputWiring adlnOutputWiring;uintptr_t orgDisplay13DPPhyGating=0;
+ Display13OutputWiring adlnOutputWiring;uintptr_t orgDisplay13DPPhyGating=0,orgDisplay13SignalLevels=0;
  uintptr_t adlnWorkLoopInGate=reinterpret_cast<uintptr_t>(workLoopInGate);
  static unsigned display13TCTarget(OSObject*p){return Display13FBMemory::field<unsigned>(p,0x120);}
  static void wrapDisplay13DPPhyGating(void*,bool);
  static unsigned wrapDisplay13TCMode(OSObject*,unsigned);
  static void drainDisplay13TCMode(unsigned);
  static bool display13TCReleaseStep(unsigned,bool);
+ static uint32_t wrapDisplay13TCSignal(void*,uint32_t,uint32_t,void*);
 } instance,*callbackXE=&instance;
 // PRODUCTION_GATE
 struct Transport : Display13FBTCIO {
@@ -78,6 +82,7 @@ static uint32_t display13TCReleaseSeq,display13TCReleaseEmpty[4],display13TCRele
 struct Display13DeferredClock {void *port {};uint32_t value {};bool pending {};};
 static Display13DeferredClock display13DeferredClocks[3];
 // PRODUCTION_RELEASE
+// PRODUCTION_SIGNAL
 template<class T>void put(void*p,unsigned at,T value){memcpy(static_cast<uint8_t*>(p)+at,&value,sizeof(value));}
 int main(){
  for(unsigned d=3;d<=6;++d)for(unsigned gone:{0U,4U,0x2dU,UINT32_MAX})for(bool cleanup:{false,true}){
@@ -172,6 +177,19 @@ int main(){
   }
   assert(!step(true)&&mode.phase==Mode::Phase::Idle&&!io.nativeMode()&&!(map.regs[p.buffer]&64)&&!c.tcObject[p.tc]);
   assert(!step(true)&&!display13TCReleaseEmpty[p.tc]&&!display13TCReleaseTries[p.tc]);
+  // A buffer that a refused training left on, with nothing behind it and the AUX idle: after 10 s without a sink the tick
+  // turns it off, never while a transcoder uses the DDI, and the next tick releases the port the normal way.
+  map.regs[p.ready]=0x1d;map.regs[0x44470]=1U<<(16+p.tc);c.tcObject[p.tc]=&port;port.refs=2;
+  assert(mode.connect(io,who,obj,d,3).status==Status::Complete);
+  map.regs[0x44470]=0;map.regs[0x64310+256*p.tc]=0;map.regs[p.buffer]|=1U<<31;
+  {
+   const auto wells=map.regs[0x45404];map.regs[0x45404]|=1U<<10;map.regs[0x60400]=0x80000000U|((d+1)<<27);
+   while(display13TCReleaseEmpty[p.tc]<12)assert(step(true)&&(map.regs[p.buffer]&(1U<<31))&&(map.regs[p.buffer]&64));
+   map.regs[0x60400]=0;map.regs[0x45404]=wells;
+  }
+  assert(step(true)&&!(map.regs[p.buffer]&(1U<<31))&&(map.regs[p.buffer]&64)&&mode.phase==Mode::Phase::Active);
+  assert(!step(true)&&mode.phase==Mode::Phase::Idle&&!io.nativeMode()&&!(map.regs[p.buffer]&64)&&!c.tcObject[p.tc]);
+  display13TCReleaseEmpty[p.tc]=display13TCReleaseTries[p.tc]=0;
   // A latch refuses the mode 0 for good: after 10 s without a sink the PHY alone goes back, never with the buffer on.
   map.regs[p.ready]=0x1d;map.regs[0x44470]=1U<<(16+p.tc);c.tcObject[p.tc]=&port;port.refs=2;
   assert(mode.connect(io,who,obj,d,3).status==Status::Complete);
@@ -181,5 +199,28 @@ int main(){
   map.regs[p.buffer]&=~(1U<<31);assert(step(true)&&!(map.regs[p.buffer]&64)&&mode.phase==Mode::Phase::Active);
   display13TCReleaseEmpty[p.tc]=display13TCReleaseTries[p.tc]=0;
  }
- puts("PASS real TC owner IO: lost HPD/mode/assignment, retained identity and power, clock stop then mode release, new orientation on reconnect, retry tick");
+// The Type-C signal levels: a refused precondition writes nothing and latches no fault, so the donor's cleanup can still turn
+// the port off; a port that is no Type-C target still latches.
+ for(unsigned d=3;d<=6;++d) {
+  display13FBPower.~Context();new(&display13FBPower)Context;auto &c=display13FBPower;MMIO map;c.map=&map;
+  Port p;assert(Port::resolve(d,p));OSObject port;c.tcObject[p.tc]=&port;port.refs=2;
+  unsigned cfg[6]={d};put(port.bytes,0x548,cfg);put(port.bytes,0x120,d);
+  instance.adlnOutputWiring.dp=instance.adlnOutputWiring.typeC=1U<<d;
+  put(c.controller,0xc8,c.power);put(c.controller,0xc40,static_cast<void*>(&map));put(c.controller,0xe00,c.workLoop);
+  map.regs={{0x45404,0},{0x45444,0},{0x45454,0},{0x42000,0x8e380000},{p.ready,0x1d},{p.buffer,0x80},{p.pll,0},{p.clock,0},{Clock::Gate,0xa5000000|Clock::gateBit(p.tc)},
+   {p.laneAssignment(),12U<<(8*(p.tc&1))},{p.pinAssignment(),4U<<(4*(p.tc&1))},{0xc4000,0},{0x44470,1U<<(16+p.tc)},
+   {0x60400,0},{0x70008,0},{0x46140,0},{p.hip,0x01010101},{p.phyRegister(0xa0),0},{0x64310+256*p.tc,0}};
+  Display13FBPowerIO power{&map};assert(Display13Power::initialize(power,c.bridge.state,Display13Power::nativeDomains(0x7b)));c.bridge.begun=true;c.bridge.selectedPorts=0x78;
+  Transport io{&port,p.tc};auto &mode=c.tcMode[p.tc];const auto who=reinterpret_cast<uintptr_t>(c.controller),obj=reinterpret_cast<uintptr_t>(&port);
+  assert(mode.connect(io,who,obj,d,3).status==Status::Complete&&io.owned(d));
+  map.writes.clear();
+  assert(XE::wrapDisplay13TCSignal(&port,0,0,nullptr)==kIOReturnNotReady&&!c.clockFaulted&&map.writes.empty());
+  assert(c.bridge.getDDI(power,d).status==Display13Power::Status::Complete);c.tcSignalReady[p.tc]=true;
+  assert(io.owned(d)&&io.linkHeld());map.writes.clear();
+  uint32_t drive=0;assert(XE::wrapDisplay13TCSignal(&port,0,0,&drive)==kIOReturnNotReady&&!c.clockFaulted&&map.writes.empty());
+  map.regs[p.ready]=0;assert(!io.owned(d));map.writes.clear();
+  assert(XE::wrapDisplay13TCSignal(&port,0,0,nullptr)==kIOReturnNotReady&&!c.clockFaulted&&map.writes.empty());
+  put(port.bytes,0x120,7U);assert(XE::wrapDisplay13TCSignal(&port,0,0,nullptr)==kIOReturnNotReady&&c.clockFaulted);
+ }
+ puts("PASS real TC owner IO: lost HPD/mode/assignment, retained identity and power, clock stop then mode release, new orientation on reconnect, retry tick, stranded buffer turned off, signal refusal without a latch");
 }
