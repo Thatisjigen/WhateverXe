@@ -5493,10 +5493,11 @@ struct Display13FBTCIO : Display13FBTCAuxIO {
             Display13TC::Port::modeMatches(read(m.ownership.port.ready),m.selectedMode) &&
             (m.selectedMode!=3 || m.lanes.unchanged(*this,m.ownership.port));
     }
-    bool quiescent(unsigned ddi) {
+    // bufferOn: the same checks, except that a buffer left on by itself, with no transcoder or pipe clock behind it, passes.
+    bool quiescent(unsigned ddi,bool bufferOn=false) {
         if(ddi!=tc+3 || !accessHeld())return false;
         const auto buffer=read(0x64000+0x100*ddi),power=read(Display13Power::Driver);
-        if(buffer==UINT32_MAX || power==UINT32_MAX || (buffer&0x80000000))return false;
+        if(buffer==UINT32_MAX || power==UINT32_MAX || (!bufferOn && (buffer&0x80000000)))return false;
         for(unsigned pipe=0;pipe<3;++pipe)if(power&(1U<<(10+2*pipe))) {
             const auto trans=read(0x60400+0x1000*pipe),conf=read(0x70008+0x1000*pipe),clock=read(0x46140+4*pipe);
             if(trans==UINT32_MAX || conf==UINT32_MAX || clock==UINT32_MAX)return false;
@@ -7827,6 +7828,11 @@ void XE::wrapDisplay13TCDisableClocks(void *controller,void *raw,void *other) {
     uint32_t record[]={1,ddi,ok};IOLockUnlock(c.lock);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13TCClockDisable",record,sizeof(record));
 }
+// A refused precondition writes nothing: that training fails, and the donor's own cleanup still has to turn the port's
+// buffer and clocks off, which a latched clock fault would refuse for every port until a reboot. Only a failed program,
+// which may have written the PHY, and a port that is no Type-C target latch it.
+// WEXDisplay13TCSignalRefused = {refusals, ddi, retained owner, phase active, native mode, ready mode, lanes unchanged,
+// link held, signal ready, drive config given, selected mode, phase, disconnect pending}; ...First keeps the first one.
 uint32_t XE::wrapDisplay13TCSignal(void *raw,uint32_t swing,uint32_t emphasis,void *drive) {
     auto self=callbackXE;auto port=static_cast<OSObject *>(raw);auto &c=display13FBPower;
     auto config=port && port->getMetaClass()->getClassSize()>=0x580 ? Display13FBMemory::field<uint32_t *>(port,0x548):nullptr;
@@ -7834,15 +7840,34 @@ uint32_t XE::wrapDisplay13TCSignal(void *raw,uint32_t swing,uint32_t emphasis,vo
     if(!c.lock)return kIOReturnNotReady;IOLockLock(c.lock);const auto ddi=display13TCTarget(port);
     // TMDS signal parameters were programmed while the path was stopped,
     // before native enablePipe. Do not run TGL DP's late voltage sequence.
-    bool ok=false;if(ddi<7){
+    static uint32_t refusals;uint32_t refused[13] {};
+    bool ok=false,latch=ddi>=7;if(ddi<7){
         Display13FBTCIO io{port,ddi-3};ok=io.owned(ddi) && io.linkHeld() && c.tcSignalReady[ddi-3];
-        if(ok && (self->adlnOutputWiring.dp&(1U<<ddi))) {
+        const bool dp=self->adlnOutputWiring.dp&(1U<<ddi);
+        if(ok && dp && drive)ok=false;
+        else if(ok && dp) {
             Display13TC::Port p;Display13TC::Port::resolve(ddi,p);
-            ok=!drive && Display13TC::DPSignal::program(io,p,Display13FBMemory::field<uint32_t>(port,0x128),swing,emphasis,
+            ok=Display13TC::DPSignal::program(io,p,Display13FBMemory::field<uint32_t>(port,0x128),swing,emphasis,
                 c.tcMode[ddi-3].selectedMode==3?c.tcMode[ddi-3].lanes.mask:15);
+            latch=!ok;
+        }
+        if(!ok && !latch) {
+            const auto &m=c.tcMode[ddi-3];const bool retained=io.retainedOwned(ddi);
+            const uint32_t values[]={++refusals,ddi,retained,m.phase==Display13TC::Mode::Phase::Active,
+                Display13FBMemory::field<uint32_t>(port,0x550)==m.selectedMode,
+                retained && Display13TC::Port::modeMatches(io.read(m.ownership.port.ready),m.selectedMode),
+                retained && (m.selectedMode!=3 || m.lanes.unchanged(io,m.ownership.port)),io.linkHeld(),
+                c.tcSignalReady[ddi-3],drive!=nullptr,m.selectedMode,uint32_t(m.phase),m.disconnectPending};
+            memcpy(refused,values,sizeof(refused));
         }
     }
-    if(!ok)adlnFault(c.clockFaulted,__LINE__);IOLockUnlock(c.lock);
+    if(latch)adlnFault(c.clockFaulted,__LINE__);IOLockUnlock(c.lock);
+    if(refused[0]) {
+        auto root=IORegistryEntry::getRegistryRoot();
+        if(!root->getProperty("WEXDisplay13TCSignalRefusedFirst"))
+            root->setProperty("WEXDisplay13TCSignalRefusedFirst",refused,sizeof(refused));
+        root->setProperty("WEXDisplay13TCSignalRefused",refused,sizeof(refused));
+    }
     return ok ? 0 : kIOReturnNotReady;
 }
 
@@ -8950,10 +8975,26 @@ bool XE::display13TCReleaseStep(unsigned tc,bool gated) {
   result=wrapDisplay13TCMode(port,0);port->release();
   IOLockLock(c.lock);
  }
+ // A training the donor gave up on can leave the buffer of the DDI on with no transcoder behind it. The clock stop that
+ // follows is refused while the buffer runs and nothing else turns it off, so the mode 0 finds the port in use and neither
+ // the clock stop nor the hand-back of the PHY below can run. On the Acer the machine powered off about a minute after a
+ // training left the port so. Once the sink has been gone for the last-resort time, with no transcoder or pipe clock on the
+ // DDI and the AUX channel idle, turn the buffer off as disablePort does and wait for its idle bit (level 4). The clock
+ // stop and the mode 0 follow on the next tick.
+ if(result && level && empty>=display13TCReleaseLastResort && c.tcObject[tc]==port && !c.tcBusy[tc] &&
+    !c.bridge.nativeAUXRefs(ddi) && io.quiescent(ddi,true)) {
+  const auto buffer=io.read(p.buffer),aux=io.read(0x64310+0x100*tc);
+  if(buffer!=UINT32_MAX && (buffer&0x80000000U) && aux!=UINT32_MAX && !(aux&0x80000000U)) {
+   io.write(p.buffer,buffer&~0x80000000U);
+   for(unsigned us=0;us<16 && !(io.read(p.buffer)&0x80U);++us)IODelay(1);
+   level=4;
+   IOLog("WEX tc release: ddi %u buffer 0x%x turned off after %u s without a sink\n",ddi,buffer,empty);
+  }
+ }
  // The native clock stop was refused or never came (a latch makes display13SSTPort null, and display13StopTranscoder then
  // refuses it): with no sink, no transcoder on the DDI and the buffer off, nothing is left to order against. stopLink keeps
  // its own checks and never puts an absent DDI reference, so a repeat is harmless; the next tick does the mode 0.
- if(result && level && empty>=display13TCReleaseEmptyTicks && c.tcObject[tc]==port &&
+ if(result && level==1 && empty>=display13TCReleaseEmptyTicks && c.tcObject[tc]==port &&
     !c.tcBusy[tc] && !c.bridge.nativeAUXRefs(ddi) && io.quiescent(ddi)) {
   const auto pll=io.read(p.pll);
   if(pll!=UINT32_MAX && ((pll&0xcc000000U) || c.bridge.nativeDDIRefs(ddi))) {
@@ -8969,7 +9010,7 @@ bool XE::display13TCReleaseStep(unsigned tc,bool gated) {
  // Last resort, for a machine that otherwise dies within the minute: a bridge or TC bank latch refuses even the target, and
  // the leases cannot be released under it. Hand back the PHY alone, buffer off as Ownership::release demands. The port stays
  // dead until a reboot, and the record says whether the machine outlives the ownership bit with the leases still held.
- if(result && empty>=display13TCReleaseLastResort && !c.tcBusy[tc] && mode.phase!=Display13TC::Mode::Phase::Idle) {
+ if(result && level!=4 && empty>=display13TCReleaseLastResort && !c.tcBusy[tc] && mode.phase!=Display13TC::Mode::Phase::Idle) {
   const auto buffer=io.read(p.buffer);
   if(buffer!=UINT32_MAX && !(buffer&0x80000000U) && (buffer&64)) {
    io.write(p.buffer,buffer&~64U);level=3;
