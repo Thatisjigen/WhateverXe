@@ -7000,6 +7000,57 @@ static bool display13BootPlaneOpen(void *access) {
 	return access && access==display13FBPower.access && __atomic_load_n(&display13BootPlaneReady,__ATOMIC_ACQUIRE) &&
 		(!__atomic_load_n(&display13PanelPlane,__ATOMIC_ACQUIRE) || __atomic_load_n(&display13BootAgain,__ATOMIC_ACQUIRE)==1);
 }
+// The write-back against the black lines over a moving wallpaper, on by default (-wex-no-scanout-flush turns it off): it
+// writes back from the CPU caches,
+// before the plane update that points a pipe at it, every page of a surface not among the last 32 flipped there. A surface rendered before it is known to be displayable
+// keeps its writes in the LLC, which the display does not snoop. WEXDisplay13AB = {2, db_sync, scanout_flush, global disables
+// dropped, plane bits dropped, scaler bits dropped, ms since boot at the last drop, surfaces written back, their pages, pages skipped
+// (no valid entry or not RAM), last surface, its microseconds, longest microseconds, ms since boot at the last write-back}.
+static int display13ScanoutFlushOn=1;
+static uint64_t display13ScanoutFlushRecord[6],display13ScanoutFlushLastMs;
+static uint64_t display13NowMs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000000;}
+static uintptr_t display13FlushPhys,display13ValidPage,display13AtInterrupt;
+static uint32_t display13ScanoutFlushRecent[32];
+static unsigned display13ScanoutFlushNext;
+static void display13ScanoutFlush(const void *plane) {
+	using Display13FBMemory::field;
+	if(!__atomic_load_n(&display13ScanoutFlushOn,__ATOMIC_RELAXED) || !display13FlushPhys || !display13ValidPage || !plane)return;
+	if(!display13AtInterrupt || reinterpret_cast<int (*)()>(display13AtInterrupt)())return;
+	const auto surface=field<uint32_t>(plane,0x120);
+	if(!surface || surface==UINT32_MAX)return;
+	for(const auto seen:display13ScanoutFlushRecent)if(seen==surface)return;
+	display13ScanoutFlushRecent[display13ScanoutFlushNext++%arrsize(display13ScanoutFlushRecent)]=surface;
+	auto &c=display13FBPower;
+	if(!c.map || c.map->getLength()!=0x1000000)return;
+	const auto base=c.map->getVirtualAddress();
+	if(!base)return;
+	const auto control=field<uint32_t>(plane,0x100),stride=field<uint32_t>(plane,0x118)&0xFFF,size=field<uint32_t>(plane,0x11C);
+	const uint32_t tiling=(control>>10)&7,height=((size>>16)&0x1FFF)+1;
+	const uint32_t unit=!tiling ? 64 : tiling==1 ? 512 : 128,rows=!tiling ? 1 : tiling==1 ? 8 : 32;
+	const uint64_t pages=(uint64_t(stride)*unit*((height+rows-1)/rows*rows)+4095)/4096,first=surface>>12;
+	if(!stride || pages>8192 || first+pages>0x100000)return;
+	const auto start=mach_absolute_time();
+	uint64_t written=0,skipped=0;
+	for(uint64_t i=0;i<pages;++i) {
+		const auto entry=reinterpret_cast<volatile uint32_t *>(base+0x800000+(first+i)*8);
+		const uint32_t low=entry[0],high=entry[1];
+		const uint64_t pa=(uint64_t(high&0x7FU)<<32)|(low&~0xFFFU);
+		// The kernel writes back through its direct map and panics outside it: managed RAM pages only.
+		if(!(low&1U) || !reinterpret_cast<int (*)(uint32_t)>(display13ValidPage)(static_cast<uint32_t>(pa>>12))) {++skipped;continue;}
+		reinterpret_cast<void (*)(uint64_t,uint32_t)>(display13FlushPhys)(pa,4096);++written;
+	}
+	uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
+	auto &r=display13ScanoutFlushRecord;
+	++r[0];r[1]+=written;r[2]+=skipped;r[3]=surface;r[4]=ns/1000;if(r[4]>r[5])r[5]=r[4];
+	display13ScanoutFlushLastMs=display13NowMs();
+}
+static bool display13ABSerialize(void *,void *,OSSerialize *serializer) {
+	const auto &f=display13ScanoutFlushRecord;
+	uint64_t r[] {2,uint64_t(display13ScanoutFlushOn),f[0],f[1],f[2],f[3],f[4],f[5],
+		display13ScanoutFlushLastMs};
+	auto out=OSData::withBytes(r,sizeof(r));if(!out)return false;
+	const bool result=out->serialize(serializer);out->release();return result;
+}
 // The boot screen over WindowServer's first frames. After a boot mode switch WindowServer's first surfaces hold the firmware's
 // linear boot screen copied byte for byte into their Y-tiled layout; read as Y it is a row of short dashes, and WindowServer's own
 // drawing replaces it region by region within about 1.3 s. So from WindowServer's first frame the panel keeps showing the firmware's
@@ -7205,6 +7256,8 @@ static void display13BootPlaneFirstFrame(Display13RegisterRead read,Display13Reg
 }
 void XE::wrapDisplay13PlaneUpdate(void *plane,bool arm) {
 	bool cursorBack=false;
+	const auto planeControl=Display13FBMemory::field<uint32_t>(plane,0x98);
+	if(planeControl==0x70180 || planeControl==0x71180 || planeControl==0x72180)display13ScanoutFlush(plane);
 	if(Display13FBMemory::field<uint32_t>(plane,0x98)==0x70180) {
 		const auto fb=Display13FBMemory::field<const void *>(plane,0x68);
 		if(fb && Display13FBMemory::field<uint32_t>(plane,0x120)!=Display13FBMemory::field<uint32_t>(fb,0x4330)) {
@@ -8617,8 +8670,18 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
             display13BootResourceAfterModeOff=checkKernelArgument("-wex-no-boot-resource-after-mode");
             display13LGBootBlackOff=checkKernelArgument("-wex-no-lg-boot-black");
             display13CursorBlackOff=checkKernelArgument("-wex-no-cursor-black");
+            if(checkKernelArgument("-wex-no-scanout-flush"))display13ScanoutFlushOn=0;
         }
         if(black && !display13BootHoldCall)display13BootHoldCall=thread_call_allocate(display13BootHoldLimit,nullptr);
+        static bool abRegistered;
+        if(black && !__atomic_exchange_n(&abRegistered,true,__ATOMIC_ACQ_REL)) {
+            display13FlushPhys=patcher.solveSymbol(KernelPatcher::KernelID,"_dcache_incoherent_io_flush64");patcher.clearError();
+            display13ValidPage=patcher.solveSymbol(KernelPatcher::KernelID,"_pmap_valid_page");patcher.clearError();
+            display13AtInterrupt=patcher.solveSymbol(KernelPatcher::KernelID,"_ml_at_interrupt_context");patcher.clearError();
+            if(auto live=OSSerializer::forTarget(nullptr,display13ABSerialize)) {
+                IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13AB",live);live->release();
+            }
+        }
         __atomic_store_n(&display13BootPlaneReady,black && display13BootPlaneCall,__ATOMIC_RELEASE);
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13HookRoutes",(routed?2U:0U)|(depth?8U:0U)|(depth==2?16U:0U)|(black?32U:0U),32);
         // HDR. On unless -wex-no-hdr-modes and -wex-no-hdr-sgx turn its two parts off, each its own step. WEXHDRReady: 1 the donor's validation, 4 its modeset, 8 the packet and 16 its way back to SDR (-wex-hdr-modes), 2 the sysctl's text (-wex-hdr-sgx).
