@@ -302,6 +302,9 @@ static bool xelpDisplay13Device(IOPCIDevice *pci) {
 // Detailed read-only display evidence is opt-in; control and first-fault
 // receipts remain active in the ordinary AlderLakeN profile.
 static bool display13TraceEnabled;
+// Boot-args that turn off, one by one, the boot screen hold, the boot resource's linear arm after a boot mode switch, and the
+// rule that keeps a USB-C display's plane off on its own memory before its first update.
+static bool display13BootHoldOff,display13BootResourceAfterModeOff,display13LGBootBlackOff;
 static bool display13Offline;
 static XELPMemory::Layout xelpMemory;
 static uint16_t xelpMemoryGGC;
@@ -6809,6 +6812,20 @@ static bool display13OtherOnBase(const void *plane) {
 	if(!fb)return false;
 	return surface ? surface==Display13FBMemory::field<uint32_t>(fb,0x4330) : display13BootScreenOnPanel();
 }
+// WEXDisplay13LGBlack, per pipe B, C, D = {offs, offs by the rule for a plane not yet learned, ms since boot at the first and last off,
+// releases by WindowServer's first update there and the ms of the last, releases by the watch and the ms of the last, disables and
+// the ms of the last}.
+static uint32_t display13LGBlackRecord[3][10];
+static void display13LGBlackNote(unsigned n,unsigned what) {
+	if(n>=3)return;
+	uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+	const auto ms=static_cast<uint32_t>(ns/1000000);
+	auto &r=display13LGBlackRecord[n];
+	if(what==0 || what==4) {++r[0];if(what==4)++r[1];if(!r[2])r[2]=ms;r[3]=ms;}
+	else if(what==1) {++r[4];r[5]=ms;}
+	else if(what==2) {++r[6];r[7]=ms;}
+	else if(what==3) {++r[8];r[9]=ms;}
+}
 static void display13OtherWatch(thread_call_param_t,thread_call_param_t) {
 	auto &c=display13FBPower;
 	if(!c.lock || !c.map)return;
@@ -6823,12 +6840,13 @@ static void display13OtherWatch(thread_call_param_t,thread_call_param_t) {
 			if(control!=UINT32_MAX && control && !(control&0x80000000U)) {
 				reg(ctl)=Display13WM::arbitrationControl(control|0x80000000U);
 				reg(ctl+0x1C)=reg(ctl+0x1C);
-				++display13OtherRecord[n][2];
+				++display13OtherRecord[n][2];display13LGBlackNote(n,2);
 			}
 		}
 	}
 	IOLockUnlock(c.lock);
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13OtherPlaneBlack",display13OtherRecord,sizeof(display13OtherRecord));
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13LGBlack",display13LGBlackRecord,sizeof(display13LGBlackRecord));
 }
 // The plane is learned from its first update, and the first modeset after boot turns it on before that update. Until then the
 // surface is the one in the hardware, read through the framebuffer's own register access: 0 is the panel's boot screen, and the
@@ -6843,15 +6861,23 @@ static bool display13OtherHardwareOnBase(void *access,unsigned n,uint32_t (*read
 	const auto fb=n+1<3 ? __atomic_load_n(&display13FBPower.pipe[n+1].memoryFramebuffer,__ATOMIC_ACQUIRE) : nullptr;
 	return fb && surface!=UINT32_MAX && surface==Display13FBMemory::field<uint32_t>(fb,0x4330);
 }
+// The watch is armed when a plane goes off, not again for each later write that keeps it off: rearrangements at boot write the
+// control several times, and each new deadline pushed the watch further away. -wex-no-lg-boot-black drops the rule for a plane
+// not yet learned.
 static uint32_t display13OtherPlaneControl(void *access,unsigned n,uint32_t value,uint32_t (*read)(void *,uint64_t)) {
 	if(n>=3 || !display13OtherWatchCall)return value;
-	if(!(value&0x80000000U)) {__atomic_store_n(&display13OtherOff[n],false,__ATOMIC_RELEASE);return value;}
+	if(!(value&0x80000000U)) {
+		if(__atomic_exchange_n(&display13OtherOff[n],false,__ATOMIC_ACQ_REL))display13LGBlackNote(n,3);
+		return value;
+	}
 	const auto plane=__atomic_load_n(&display13OtherPlane[n],__ATOMIC_ACQUIRE);
-	if(plane ? !display13OtherOnBase(plane) : !display13OtherHardwareOnBase(access,n,read))return value;
-	__atomic_store_n(&display13OtherOff[n],true,__ATOMIC_RELEASE);
-	++display13OtherRecord[n][0];
-	uint64_t deadline;clock_interval_to_deadline(30,kSecondScale,&deadline);
-	thread_call_enter_delayed(display13OtherWatchCall,deadline);
+	if(plane ? !display13OtherOnBase(plane) : display13LGBootBlackOff || !display13OtherHardwareOnBase(access,n,read))return value;
+	const bool already=__atomic_exchange_n(&display13OtherOff[n],true,__ATOMIC_ACQ_REL);
+	++display13OtherRecord[n][0];display13LGBlackNote(n,plane ? 0 : 4);
+	if(!already) {
+		uint64_t deadline;clock_interval_to_deadline(30,kSecondScale,&deadline);
+		thread_call_enter_delayed(display13OtherWatchCall,deadline);
+	}
 	return value&~0x80000000U;
 }
 // The boot screen at the first modeset. The firmware scans the panel from the framebuffer's base memory, offset 0, in linear
@@ -6871,12 +6897,26 @@ static bool display13BootScreenOnPanel() {
 static thread_call_t display13BootPlaneCall;
 using Display13RegisterRead=uint32_t (*)(void *,uint64_t);
 using Display13RegisterWrite=void (*)(void *,uint64_t,uint32_t);
+// The boot screen kept over WindowServer's first frames: display13BootHoldBegin below.
+// WEXDisplay13BootHold = {started, surface writes kept on the boot screen, reads answered, end (1 a surface write after the minimum,
+// 2 time limit, 3 another control, 4 the base memory or the plane turned off), ms held, first surface, last surface, framebuffer control}.
+static uint32_t display13BootHold,display13BootHoldRecord[8];
+// WEXDisplay13BootHoldDecision = {decided, started, why not (1 boot-arg, 2 another output, 3 boot plane not linear or no boot screen,
+// 4 boot screen shown again, 5 control or stride, 6 hardware plane, 7 not ready), other outputs (bit 0-1 TRANSCONF B, C, bit 2
+// DDI B, bit 3-6 DDI TC1-4, bit 7-10 DP Alt live TC1-4, bit 11-14 Type-C mode not idle), ms since boot at the decision, pipe A's
+// pending watermark bits at the end, its latch status at the end, ms since boot at the end}.
+static uint32_t display13BootHoldDecision[8];
+static void display13BootHoldPipeA(uint32_t &pending,uint32_t &latch);
 static void display13BootPlanePublish(thread_call_param_t,thread_call_param_t) {
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootPlane",display13BootPlaneRecord,sizeof(display13BootPlaneRecord));
 	if(display13BootAgainRecord[0])
 		IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootScreenAgain",display13BootAgainRecord,sizeof(display13BootAgainRecord));
 	if(display13BootAgainArmRecord[0])
 		IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootAgainArm",display13BootAgainArmRecord,sizeof(display13BootAgainArmRecord));
+	if(display13BootHoldRecord[0])
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootHold",display13BootHoldRecord,sizeof(display13BootHoldRecord));
+	if(display13BootHoldDecision[0])
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootHoldDecision",display13BootHoldDecision,sizeof(display13BootHoldDecision));
 }
 // The boot screen instead of black, once. A USB-C display attached at boot comes up after the panel's first real frame, and the
 // framebuffer then points the panel's plane at its base memory again until WindowServer draws there: the black above turns that
@@ -6902,6 +6942,101 @@ static bool display13BootAgainBegin() {
 static bool display13BootPlaneOpen(void *access) {
 	return access && access==display13FBPower.access && __atomic_load_n(&display13BootPlaneReady,__ATOMIC_ACQUIRE) &&
 		(!__atomic_load_n(&display13PanelPlane,__ATOMIC_ACQUIRE) || __atomic_load_n(&display13BootAgain,__ATOMIC_ACQUIRE)==1);
+}
+// The boot screen over WindowServer's first frames. After a boot mode switch WindowServer's first surfaces hold the firmware's
+// linear boot screen copied byte for byte into their Y-tiled layout; read as Y it is a row of short dashes, and WindowServer's own
+// drawing replaces it region by region within about 1.3 s. So from WindowServer's first frame the panel keeps showing the firmware's
+// screen as the boot plane did, from the framebuffer's base memory with the control and pitch the hardware had. The framebuffer's
+// writes of the control, the stride and the surface are kept and its reads get them back: its flip bookkeeping compares
+// PLANE_SURFLIVE with the surfaces it queued, and sees its own flips complete. The first surface write at least 1.5 s after the
+// start goes to the hardware with the framebuffer's control and stride; 3 s after the start a thread call does it anyway. Once per
+// boot, only from WindowServer's first frame while the boot plane is linear; another control, the base memory or a plane turned off
+// end it at once. The price is a still boot screen for those seconds.
+static uint32_t display13BootHoldControl,display13BootHoldStride,display13BootHoldSurface,display13BootHoldBase,display13BootHoldHardware;
+static uint64_t display13BootHoldStart;
+static thread_call_t display13BootHoldCall;
+static void *display13BootHoldAccess;
+static Display13RegisterWrite display13BootHoldWriter;
+constexpr uint64_t display13BootHoldMinimumMs=1500;
+constexpr uint32_t display13BootHoldLimitS=3;
+static bool display13BootHolding(void *access) {
+	return access && access==display13BootHoldAccess && __atomic_load_n(&display13BootHold,__ATOMIC_ACQUIRE)==1;
+}
+static uint32_t display13BootHoldMs() {
+	uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-display13BootHoldStart,&ns);return static_cast<uint32_t>(ns/1000000);
+}
+// Once: the framebuffer's own control and stride go to the hardware, and its surface too when the caller is not writing one.
+static bool display13BootHoldEnd(uint32_t reason,bool surface) {
+	uint32_t holding=1;
+	if(!__atomic_compare_exchange_n(&display13BootHold,&holding,2U,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return false;
+	auto &r=display13BootHoldRecord;r[3]=reason;r[4]=display13BootHoldMs();r[6]=display13BootHoldSurface;
+	display13BootHoldPipeA(display13BootHoldDecision[5],display13BootHoldDecision[6]);
+	{uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);display13BootHoldDecision[7]=static_cast<uint32_t>(ns/1000000);}
+	if(const auto write=display13BootHoldWriter) {
+		write(display13BootHoldAccess,0x70180,display13BootHoldControl);write(display13BootHoldAccess,0x70188,display13BootHoldStride);
+		if(surface)write(display13BootHoldAccess,0x7019C,display13BootHoldSurface);
+	}
+	__atomic_store_n(&display13BootLinear,false,__ATOMIC_RELEASE);
+	if(display13BootPlaneCall)thread_call_enter(display13BootPlaneCall);
+	return true;
+}
+static void display13BootHoldLimit(thread_call_param_t,thread_call_param_t) {display13BootHoldEnd(2,true);}
+// From the plane update of WindowServer's first frame, before the framebuffer writes it: the values it is about to write.
+// others: the outputs besides the panel that are on or connected (display13BootOtherOutputs); with any, no hold. An external display
+// brings up its own pipe while the framebuffer rearranges both, and the hold was made for the panel alone.
+static bool display13BootHoldBegin(void *access,const void *plane,const void *fb,Display13RegisterRead read,Display13RegisterWrite write,
+	uint32_t others) {
+	using Display13FBMemory::field;
+	auto &d=display13BootHoldDecision;
+	if(__atomic_load_n(&display13BootHold,__ATOMIC_ACQUIRE) || d[0])return false;
+	{uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);d[0]=1;d[3]=others;d[4]=static_cast<uint32_t>(ns/1000000);}
+	if(!display13BootHoldCall || !access || !read || !write || !plane || !fb) {d[2]=7;return false;}
+	if(others) {d[2]=2;return false;}
+	const auto control=field<uint32_t>(plane,0x100),stride=field<uint32_t>(plane,0x118),firmware=display13BootFirmwareStride;
+	if(!__atomic_load_n(&display13BootLinear,__ATOMIC_ACQUIRE) || !display13BootScreenOnPanel()) {d[2]=3;return false;}
+	if(__atomic_load_n(&display13BootAgain,__ATOMIC_ACQUIRE)==1) {d[2]=4;return false;}
+	if(!(control&0x80000000U) || ((control>>10)&7)!=4 || !Display13WM::supportedRGBControl(control) || stride*2!=firmware) {d[2]=5;return false;}
+	const auto base=field<uint32_t>(fb,0x4330),hardware=read(access,0x70180);
+	if(hardware==UINT32_MAX || !(hardware&0x80000000U) || ((hardware>>10)&7) || read(access,0x70188)!=firmware ||
+	   read(access,0x7019C)!=base) {d[2]=6;return false;}
+	d[1]=1;
+	display13BootHoldAccess=access;display13BootHoldWriter=write;display13BootHoldHardware=hardware;
+	display13BootHoldControl=control;display13BootHoldStride=stride;display13BootHoldBase=base;
+	display13BootHoldSurface=field<uint32_t>(plane,0x120);display13BootHoldStart=mach_absolute_time();
+	auto &r=display13BootHoldRecord;r[0]=1;r[5]=display13BootHoldSurface;r[7]=control;
+	__atomic_store_n(&display13BootHold,1U,__ATOMIC_RELEASE);
+	uint64_t deadline;clock_interval_to_deadline(display13BootHoldLimitS,kSecondScale,&deadline);
+	thread_call_enter_delayed(display13BootHoldCall,deadline);
+	return true;
+}
+// The register write hook, after the boot plane: the value that goes to the hardware.
+static uint32_t display13BootHoldWrite(void *access,uint64_t reg,uint32_t value) {
+	if(!display13BootHolding(access))return value;
+	// Another pipe, DDI or plane being turned on: the framebuffer rearranges, and plane A gets its own registers back first.
+	if((value&0x80000000U) && (reg==0x71008 || reg==0x72008 || reg==0x64100 || reg==0x64300 || reg==0x64400 || reg==0x64500 ||
+	   reg==0x64600 || reg==0x71180 || reg==0x72180)) {display13BootHoldEnd(5,true);return value;}
+	if(reg!=0x70180 && reg!=0x70188 && reg!=0x7019C)return value;
+	if(reg==0x70180) {
+		if(!(value&0x80000000U) || ((value>>10)&7)!=4 || !Display13WM::supportedRGBControl(value)) {display13BootHoldEnd(value&0x80000000U ? 3 : 4,true);return value;}
+		display13BootHoldControl=value;return display13BootHoldHardware;
+	}
+	if(reg==0x70188) {display13BootHoldStride=value;return display13BootFirmwareStride;}
+	if(value==display13BootHoldBase) {display13BootHoldEnd(4,false);return value;}
+	display13BootHoldSurface=value;
+	if(display13BootHoldMs()>=display13BootHoldMinimumMs && display13BootHoldEnd(1,false))return value;
+	if(!display13BootHolding(access))return value;
+	++display13BootHoldRecord[1];
+	return display13BootHoldBase;
+}
+// The register read hook, after the boot plane: what the framebuffer wrote.
+static uint32_t display13BootHoldRead(void *access,uint64_t reg,uint32_t value) {
+	if(!display13BootHolding(access))return value;
+	uint32_t answer=value;
+	if(reg==0x70180 && value==display13BootHoldHardware)answer=display13BootHoldControl;
+	else if(reg==0x70188 && value==display13BootFirmwareStride)answer=display13BootHoldStride;
+	else if((reg==0x7019C || reg==0x701AC) && value==display13BootHoldBase)answer=display13BootHoldSurface;
+	if(answer!=value)__atomic_fetch_add(&display13BootHoldRecord[2],1U,__ATOMIC_RELAXED);
+	return answer;
 }
 // The register write hook calls this last, with the value the framebuffer means to write.
 static uint32_t display13BootPlaneWrite(void *access,uint64_t reg,uint32_t value,Display13RegisterRead read,Display13RegisterWrite write) {
@@ -6970,6 +7105,38 @@ static uint32_t display13BootPlaneRead(void *access,uint64_t reg,uint32_t value)
 static uint32_t display13BootPlaneLatchControl(uint32_t value) {
 	return __atomic_load_n(&display13BootLinear,__ATOMIC_ACQUIRE) && value==(display13BootTiledControl&~(7U<<10)) ? display13BootTiledControl : value;
 }
+// The watermark latch reads plane A as the framebuffer wrote it: through the boot screen hold, which keeps its own control,
+// stride and surface in the registers while the framebuffer's flips and watermark trigger go on, then through the boot plane.
+static uint32_t display13LatchRegister(uint32_t reg,uint32_t value) {
+	const auto held=display13BootHoldRead(display13FBPower.access,reg,value);
+	if(held!=value)return held;
+	return reg==0x70180 ? display13BootPlaneLatchControl(value) : value;
+}
+// A latch on pipe A that fails while the boot screen hold is on waits for the next flush instead of faulting the watermark owner:
+// that fault stops every later watermark program, an external display's pipe included, until the next boot.
+static bool display13LatchHeldByBootHold(unsigned pipe,Display13WM::Latch &result) {
+	if(pipe || result.status==Display13WM::Status::Complete || result.status==Display13WM::Status::Unavailable ||
+	   !display13BootHolding(display13FBPower.access))return false;
+	result.status=Display13WM::Status::Unavailable;result.check=Display13WM::LatchCheck::AwaitingFlip;
+	return true;
+}
+// The outputs besides the panel that are on or connected, for the hold: bit 0-1 TRANSCONF B, C; bit 2 DDI B; bit 3-6 DDI TC1-4;
+// bit 7-10 DP Alt live TC1-4 (GEN11_DE_HPD_ISR 16+tc); bit 11-14 a Type-C mode not idle.
+static uint32_t display13BootOtherOutputs(void *access,Display13RegisterRead read) {
+	if(!access || !read)return 0;
+	uint32_t mask=0;
+	const uint32_t transcoders[] {0x71008,0x72008},buffers[] {0x64100,0x64300,0x64400,0x64500,0x64600};
+	for(unsigned i=0;i<arrsize(transcoders);++i) {const auto v=read(access,transcoders[i]);if(v!=UINT32_MAX && (v&0x80000000U))mask|=1U<<i;}
+	for(unsigned i=0;i<arrsize(buffers);++i) {const auto v=read(access,buffers[i]);if(v!=UINT32_MAX && (v&0x80000000U))mask|=1U<<(2+i);}
+	const auto live=read(access,0x44470);
+	if(live!=UINT32_MAX)mask|=((live>>16)&15U)<<7;
+	for(unsigned tc=0;tc<4;++tc)if(display13FBPower.tcMode[tc].phase!=Display13TC::Mode::Phase::Idle)mask|=1U<<(11+tc);
+	return mask;
+}
+static void display13BootHoldPipeA(uint32_t &pending,uint32_t &latch) {
+	pending=__atomic_load_n(&display13FBPower.pipe[0].wmPending,__ATOMIC_RELAXED);
+	latch=static_cast<uint32_t>(display13FBPower.pipe[0].wmLatch.status);
+}
 // The first real frame: the tiled stride goes back before the framebuffer's update latches it with the new surface.
 static void display13BootPlaneFirstFrame(Display13RegisterRead read,Display13RegisterWrite write) {
 	if(!__atomic_exchange_n(&display13BootLinear,false,__ATOMIC_ACQ_REL))return;
@@ -6984,13 +7151,24 @@ void XE::wrapDisplay13PlaneUpdate(void *plane,bool arm) {
 		const auto fb=Display13FBMemory::field<const void *>(plane,0x68);
 		if(fb && Display13FBMemory::field<uint32_t>(plane,0x120)!=Display13FBMemory::field<uint32_t>(fb,0x4330)) {
 			__atomic_store_n(&display13PanelPlane,plane,__ATOMIC_RELEASE);
-			if(!__atomic_load_n(&display13BootFirstFrameTime,__ATOMIC_ACQUIRE))
-				__atomic_store_n(&display13BootFirstFrameTime,mach_absolute_time(),__ATOMIC_RELEASE);
+			const bool first=!__atomic_load_n(&display13BootFirstFrameTime,__ATOMIC_ACQUIRE);
+			if(first)__atomic_store_n(&display13BootFirstFrameTime,mach_absolute_time(),__ATOMIC_RELEASE);
 			if(__atomic_load_n(&display13BootAgain,__ATOMIC_ACQUIRE)==1) {
 				__atomic_store_n(&display13BootAgain,2U,__ATOMIC_RELEASE);++display13BootAgainRecord[1];
 			}
-			display13BootPlaneFirstFrame(reinterpret_cast<Display13RegisterRead>(callbackXE->orgDisplay13GMBusRead),
-				reinterpret_cast<Display13RegisterWrite>(callbackXE->orgDisplay13GMBusWrite));
+			const auto read=reinterpret_cast<Display13RegisterRead>(callbackXE->orgDisplay13GMBusRead);
+			const auto write=reinterpret_cast<Display13RegisterWrite>(callbackXE->orgDisplay13GMBusWrite);
+			const auto access=display13FBPower.access;
+			bool holding=false;
+			if(first && display13BootHoldOff && !display13BootHoldDecision[0]) {
+				uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+				display13BootHoldDecision[0]=1;display13BootHoldDecision[2]=1;display13BootHoldDecision[4]=static_cast<uint32_t>(ns/1000000);
+				if(display13BootPlaneCall)thread_call_enter(display13BootPlaneCall);
+			} else if(first) {
+				holding=display13BootHoldBegin(access,plane,fb,read,write,display13BootOtherOutputs(access,read));
+				if(!holding && display13BootPlaneCall)thread_call_enter(display13BootPlaneCall);
+			}
+			if(!holding && !display13BootHolding(access))display13BootPlaneFirstFrame(read,write);
 			// The cache may have read the register while it was off: hwUpdateRegCache, when a path is allocated.
 			if(__atomic_exchange_n(&display13PlaneOff,false,__ATOMIC_ACQ_REL)) {
 				auto &control=*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(plane)+0x100);
@@ -7002,6 +7180,7 @@ void XE::wrapDisplay13PlaneUpdate(void *plane,bool arm) {
 		if(!display13OtherOnBase(plane) && __atomic_exchange_n(&display13OtherOff[n],false,__ATOMIC_ACQ_REL)) {
 			auto &control=*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(plane)+0x100);
 			if(!(control&0x80000000U)) {control|=0x80000000U;++display13OtherRecord[n][1];}
+			display13LGBlackNote(n,1);
 		}
 	}
 	FunctionCast(wrapDisplay13PlaneUpdate,callbackXE->orgDisplay13PlaneUpdate)(plane,arm);
@@ -8368,6 +8547,12 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
             black=display13PlaneWatchCall && patcher.routeMultipleShort(index,&route,1,address,size);patcher.clearError();
         }
         if(black && !display13BootPlaneCall)display13BootPlaneCall=thread_call_allocate(display13BootPlanePublish,nullptr);
+        if(black) {
+            display13BootHoldOff=checkKernelArgument("-wex-no-boot-hold");
+            display13BootResourceAfterModeOff=checkKernelArgument("-wex-no-boot-resource-after-mode");
+            display13LGBootBlackOff=checkKernelArgument("-wex-no-lg-boot-black");
+        }
+        if(black && !display13BootHoldCall)display13BootHoldCall=thread_call_allocate(display13BootHoldLimit,nullptr);
         __atomic_store_n(&display13BootPlaneReady,black && display13BootPlaneCall,__ATOMIC_RELEASE);
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13HookRoutes",(routed?2U:0U)|(depth?8U:0U)|(depth==2?16U:0U)|(black?32U:0U),32);
         // HDR. On unless -wex-no-hdr-modes and -wex-no-hdr-sgx turn its two parts off, each its own step. WEXHDRReady: 1 the donor's validation, 4 its modeset, 8 the packet and 16 its way back to SDR (-wex-hdr-modes), 2 the sysctl's text (-wex-hdr-sgx).
@@ -9241,6 +9426,7 @@ uint32_t XE::wrapDisplay13GMBusRead(void *access,uint64_t reg) {
     if(comboClockAccess(access))reg=comboClockTransaction.translation.reg(reg,XELPComboClock::donorPC(callbackXE->framebufferClockImage,caller));
     auto value=FunctionCast(wrapDisplay13GMBusRead,callbackXE->orgDisplay13GMBusRead)(access,reg);
     value=display13BootPlaneRead(access,reg,value);
+    value=display13BootHoldRead(access,reg,value);
     const auto start=callbackXE->adlnGMBusFunction;
     adlnObserveGMBus(false,reg,value,caller,start);
     if(reg==0xC5108 && caller>=start && caller-start==0x7E8 && access==display13FBPower.access) {
@@ -9562,6 +9748,7 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
     }
     value=display13BootPlaneWrite(access,reg,value,reinterpret_cast<Display13RegisterRead>(callbackXE->orgDisplay13GMBusRead),
         reinterpret_cast<Display13RegisterWrite>(callbackXE->orgDisplay13GMBusWrite));
+    value=display13BootHoldWrite(access,reg,value);
     FunctionCast(wrapDisplay13GMBusWrite,callbackXE->orgDisplay13GMBusWrite)(access,reg,value);
     if(reg==0x70180 && __atomic_exchange_n(&display13BootAgainArmPending,false,__ATOMIC_ACQ_REL))
         display13BootAgainArm(access,reinterpret_cast<Display13RegisterRead>(callbackXE->orgDisplay13GMBusRead),
@@ -11321,6 +11508,8 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 			} else r.status=Display13WM::Status::Input;
 			if(r.status==Display13WM::Status::Complete) {
 				surface=io.read((cursor ? 0x70084 : 0x7019C)+bank);
+				// The boot screen hold leaves the base memory in the register: the trigger re-arms the framebuffer's own surface.
+				if(!cursor && !bank)surface=display13BootHoldRead(display13FBPower.access,0x7019C,surface);
 				if(surface==UINT32_MAX)r.status=Display13WM::Status::Readback;
 			}
 		} else r.status=Display13WM::Status::Power;
@@ -11396,8 +11585,7 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 		IOMemoryMap *map;
 		bool readable(uint32_t reg) const {return map && map->getLength()==0x1000000 && map->getVirtualAddress() && !(reg&3) && reg<=0xFFFFFC;}
 		uint32_t read(uint32_t reg) const {
-			const auto v=*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg);
-			return reg==0x70180 ? display13BootPlaneLatchControl(v) : v;
+			return display13LatchRegister(reg,*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg));
 		}
 		uint64_t nativeClockHz() {Display13FBClockIO clockIO {map};return Display13Clock::read(clockIO,display13ClockVariant()).nativeHz();}
 		uint64_t nowUs() {uint64_t t=0,ns=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns/1000;}
@@ -11619,6 +11807,7 @@ void XE::display13WMArmUpdate(IOService *fb) {
             callbackXE->dsiFirstWakeLatch=false;
         } else if(result.status==Display13WM::Status::Complete)callbackXE->dsiFirstWakeLatch=false;
     }
+	display13LatchHeldByBootHold(pipe,result);
 	c.pipe[pipe].wmLatch=result;c.pipe[pipe].wmCommitting=false;
 	if(result.status!=Display13WM::Status::Complete && result.status!=Display13WM::Status::Unavailable)adlnFault(c.watermarkFaulted,__LINE__);
 	record[0]=1;record[1]=static_cast<uint32_t>(result.status);record[2]=pending;record[3]=c.pipe[pipe].wmPending;
@@ -14092,7 +14281,8 @@ static bool display13BootResourceDecided;
 static void display13BootResourceAfterMode(void *pipe,void *result,void *resource,const void *fb,const void *accel,uint32_t *record) {
 	using Display13FBMemory::field;
 	auto &c=display13FBPower;
-	if(display13BootResourceDecided || !__atomic_load_n(&display13BootLinear,__ATOMIC_ACQUIRE) || !display13BootScreenOnPanel())return;
+	if(display13BootResourceAfterModeOff || display13BootResourceDecided || !__atomic_load_n(&display13BootLinear,__ATOMIC_ACQUIRE) ||
+	   !display13BootScreenOnPanel())return;
 	display13BootResourceDecided=true;
 	Display13FBBootIO io{c.map};
 	const auto surface=field<uint32_t>(fb,0x4330);

@@ -198,5 +198,8 @@
   "-wex-native-hevc-teardown": [],
   "-wex-native-gpgpu-preempt": [],
   "-wex-g15-gtgov-off": [],
+  "-wex-no-boot-hold": [],
+  "-wex-no-boot-resource-after-mode": [],
+  "-wex-no-lg-boot-black": [],
   "-wex-no-edp": []
 }
