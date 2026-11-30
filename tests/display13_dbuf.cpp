@@ -147,9 +147,10 @@ int main() {
     stopped.r[0x70008]=Request;assert(singlePipeLayout(stopped,st).status==Status::Conflict && !stopped.writes);
     assert(tracker(io,s)==Status::Complete);
     for(auto reg:regs)assert((io.r[reg]&MinTracker)==0x10000 && (io.r[reg]&0xF80000)==0x400000);
-    assert(power(io,s,7,3)==Status::Complete && s.owned==4);
+    // A slice of B's bank brings its pair: unjoined MBUS hashes the bank over S2 and S3.
+    assert(power(io,s,7,3)==Status::Complete && s.owned==12 && s.requested==15);
     assert(power(io,s,3,3)==Status::Complete && !s.owned && s.requested==3);
-    assert(io.delays==20); // Full 10us settling for acquisition and release.
+    assert(io.delays==40); // Full 10us settling for each acquisition and release.
     assert(power(io,s,0,0)==Status::Conflict && s.requested==3); // Cannot underreport a tracked active consumer.
     IO joined;joined.r[0x4438C]=0xC0000700;joined.r[0x7027C]=0x0FFF0000;
     for(auto reg:regs)joined.r[reg]|=Request|On;
@@ -211,7 +212,8 @@ int main() {
     assert(retire(retirement,noProgress,0x03FF0000,0,10,10)==Status::Conflict && noProgress.unretired==3 && rt.owned==2);
     auto wrongRange=rt;
     assert(retire(retirement,wrongRange,0x07FF0000,0,10,11)==Status::Conflict && wrongRange.unretired==3);
-    assert(retire(retirement,rt,0x03FF0000,0,0xFFFFFFFE,0)==Status::Complete && !rt.unretired && !rt.owned && rt.requested==1);
+    // The retirement clears the old range, but A keeps both slices of its bank while it has a plane.
+    assert(retire(retirement,rt,0x03FF0000,0,0xFFFFFFFE,0)==Status::Complete && !rt.unretired && rt.owned==2 && rt.requested==3);
     IO cursor;State cs;assert(begin(cursor,cs)==Status::Complete);
     assert(prepareCursor(cursor,cs)==Status::Range && !cursor.writes); // GOP primary overlaps native cursor reservation.
     IO cursorReady;cursorReady.r[0x7027C]=0x07FF0028;State cr;
@@ -402,8 +404,8 @@ int main() {
      assert(finishPrimary(io,s,1)==Status::Complete && retire(io,s,io.r[0x7127C],0,10,11,1)==Status::Complete);
      assert(preparePrimary(io,s,2600,2899,2)==Status::Complete);io.r[0x7227C]=0x03530228U;
      assert(finishPrimary(io,s,2)==Status::Complete && retire(io,s,io.r[0x7227C],0,20,21,2)==Status::Complete);
-     assert(s.owned==4 && s.pipe[1].consumers==4 && s.pipe[2].consumers==4);
-     assert(stopPipe(io,s,2)==Status::Complete && s.owned==4 && s.requested==7 && s.pipe[1].consumers==4);
+     assert(s.owned==12 && s.pipe[1].consumers==4 && s.pipe[2].consumers==4); // S2 of B's bank brings S3 with it.
+     assert(stopPipe(io,s,2)==Status::Complete && s.owned==12 && s.requested==15 && s.pipe[1].consumers==4);
      assert(stopPipe(io,s,1)==Status::Complete && !s.owned && s.requested==3 && s.consumers==3);
      assert(detach(io,s,2)==Status::Complete && s.selected==3 && !s.pipe[2].primary.end);}
     // Three-connector board capacity reserves B/C before their arrival.
@@ -458,8 +460,10 @@ int main() {
      {auto other=s;auto hw=io;assert(preparePrimary(hw,other,2600,2899,2)==Status::Range && hw.writes==io.writes);}
      assert(retire(io,s,io.r[0x7127C],0,10,11,1)==Status::Complete && !s.pipe[1].heldPrimary.end);
      assert(preparePrimary(io,s,2600,2899,2)==Status::Complete);}
-    // A's ACK while B has old S3 consumers does not release S3. Only B's
-    // own qualified ACK can do that, and a failed release restores its hold.
+    // A's ACK while B has old S3 consumers does not release S3. B's own
+    // qualified ACK of a range inside S2 keeps it too, as its bank stays
+    // paired; only B's stop releases the pair, and a failed release restores
+    // its hold.
     {IO io;State s;assert(begin(io,s)==Status::Complete && bindOffPipe(io,s,1)==Status::Complete);
      assert(preparePrimary(io,s,2088,4095,1)==Status::Complete);io.r[0x7127C]=0x07FF0028U;
      assert(finishPrimary(io,s,1)==Status::Complete && retire(io,s,io.r[0x7127C],0,10,11,1)==Status::Complete);
@@ -467,9 +471,12 @@ int main() {
      assert(finishPrimary(io,s,1)==Status::Complete && s.pipe[1].unretired==12);
      assert(preparePrimary(io,s,40,2047)==Status::Complete);io.r[0x7027C]=0x07FF0028;assert(finishPrimary(io,s)==Status::Complete);
      assert(retire(io,s,0x07FF0028,0,20,21)==Status::Complete && s.pipe[1].unretired==12 && s.owned==12);
-     io.reject=regs[3];const auto old=s.pipe[1];
-     assert(retire(io,s,io.r[0x7127C],0,30,31,1)==Status::Readback && s.faulted && s.pipe[1].unretired==old.unretired &&
-        s.pipe[1].heldPrimary.end==old.heldPrimary.end && s.pipe[0].consumers==3);}
+     io.reject=regs[3];const auto writes=io.writes;
+     assert(retire(io,s,io.r[0x7127C],0,30,31,1)==Status::Complete && io.writes==writes && s.owned==12 &&
+        s.pipe[1].consumers==4 && !s.pipe[1].unretired);
+     const auto old=s.pipe[1];
+     assert(stopPipe(io,s,1)==Status::Readback && s.faulted && s.pipe[1].consumers==old.consumers &&
+        s.pipe[1].unretired==old.unretired && s.pipe[0].consumers==3);}
     {IO io;State s;assert(begin(io,s)==Status::Complete && bindOffPipe(io,s,1)==Status::Complete);
      assert(preparePrimary(io,s,2088,4095,1)==Status::Complete);io.r[0x7127C]=0x07FF0028U;assert(finishPrimary(io,s,1)==Status::Complete);
      const auto writes=io.writes;assert(power(io,s,3,3)==Status::Conflict && io.writes==writes && s.pipe[1].consumers==12);}

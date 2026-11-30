@@ -12068,7 +12068,7 @@ static bool display13RetainedEngine(bool repair) {
     if (pll==UINT32_MAX) return false;
     const bool running=(pll&0xc0000000U)==0xc0000000U;
     Display13FBDBUFIO buffers{c.map};
-    const auto expected=c.dbuf.requested | c.dbuf.consumers | c.dbuf.unretired;
+    const auto expected=c.dbuf.requested | Display13DBUF::banks(c.dbuf,c.dbuf.consumers | c.dbuf.unretired);
     if (running && Display13DBUF::retainedSlices(buffers,expected,false)) return true;
     if (!repair || !c.dbuf.begun || c.dbuf.faulted || c.dbuf.updating ||
         !Display13Power::held(power,c.bridge.state,Display13Power::bit(Display13Power::Domain::PW1))) return false;

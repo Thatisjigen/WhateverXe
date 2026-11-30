@@ -60,6 +60,14 @@ inline uint32_t allowed(const State &s,unsigned p) {
     if(p>=3)return 0;
     return s.joined ? (p==0 ? 15U : 0U) : p==0 ? 3U : 12U;
 }
+// The slices a consumer mask needs powered. Unjoined, MBUS hashes each bank over both slices of its pair (A: S1 and S2,
+// B and C: S3 and S4), so a plane needs the pair whatever the block offsets of its allocation; joined, all four. Linux
+// powers the same pairs (adlp_compute_dbuf_slices). By offsets alone, a pipe B plane that ends below block 3072 left
+// S4 off once nothing else had requested it, and that plane scanned out regular vertical stripes.
+inline uint32_t banks(const State &s,uint32_t mask) {
+    mask&=15U;if(!mask)return 0;
+    return s.joined ? 15U : (mask&3U ? 3U : 0U)|(mask&12U ? 12U : 0U);
+}
 // State ranges and pendingRaw use absolute DBUF blocks. Plane registers and
 // the native plane ABI use MBUS-relative blocks. In unjoined ADL-P/N, B/C's
 // MBUS bank starts at S3 (2048); A and joined A start at zero.
@@ -269,7 +277,7 @@ template<class IO> Status power(IO &io,State &s,uint32_t wanted,uint32_t consume
     if(wells==UINT32_MAX || (wells&3)!=3 || io.read(0x4438C)!=s.mbus)return fail(s,Status::Power);
     // Predecessor requests are retained until explicit resource ownership
     // transfer. A power enable does not itself authorize their teardown.
-    wanted|=s.initialRequests;
+    wanted=banks(s,wanted)|s.initialRequests;
     // Preflight all requests before changing any of them. An unexpected owner
     // change in a later slice must not first power off an earlier slice.
     uint32_t before[4] {};

@@ -171,9 +171,10 @@ struct Case {
   auto &c=display13FBPower;auto &irq=display13FBIRQ;auto &clock=comboClockTransaction;
   c.lock=&ownerLock;c.controller=&controller;c.power=&controller;c.map=&map;c.workLoop=&loop;c.dsiPort=&port;
   c.pipe[0].memoryFramebuffer=&fb;c.pipe[0].scanout.record=0x1000;c.pipe[0].publishedScanout=0x1000;c.transcoders.dsi0Pipe=0;c.dbuf.transcoders=c.transcoders;
-  c.dbuf.begun=true;c.dbuf.selected=3;c.dbuf.initialRequests=c.dbuf.requested=c.dbuf.powered=5;
+  // Firmware requests both pairs: a plane in S0 or S2 keeps its whole MBUS bank powered.
+  c.dbuf.begun=true;c.dbuf.selected=3;c.dbuf.initialRequests=c.dbuf.requested=c.dbuf.powered=15;
   c.dbuf.pipe[0].consumers=c.dbuf.pipe[0].unretired=1;c.dbuf.pipe[1].consumers=4;Display13DBUF::syncMasks(c.dbuf);
-  map.reg(Display13DBUF::regs[0])=map.reg(Display13DBUF::regs[2])=0xC0000000;
+  for(auto reg:Display13DBUF::regs)map.reg(reg)=0xC0000000;
   xe.adlnTopologyController=&controller;xe.dsiProfile=profile();
   c.bootDSI=decodeReadout([&](uint32_t r,uint32_t &v){v=map.reg(r);return true;},38400);assert(c.bootDSI.matches(xe.dsiProfile));xe.dsiBoot.source=c.bootDSI;
   clock.lock=&clockLock;clock.allocation.external[0]=reinterpret_cast<uintptr_t>(&controller);clock.allocation.binding[0]=2;
