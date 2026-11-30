@@ -379,11 +379,12 @@ static void display13TCReleaseArm(){}
 static void display13TCReleaseSetup(){}
 static uint32_t display13CoreRead(IOMemoryMap*,uint32_t (&v)[20]){for(auto &x:v)x=0;return UINT32_MAX;}
 static bool display13CoreValid(uint32_t){return false;}
-static bool display13BootPlaneReady;
-static void *display13PlaneWatchCall,*display13OtherWatchCall,*display13BootPlaneCall;
+static bool display13BootHoldOff,display13LGBootBlackOff,display13BootPlaneReady;
+static void *display13PlaneWatchCall,*display13OtherWatchCall,*display13BootPlaneCall,*display13BootHoldCall;
 static void display13PlaneWatch(void*,void*){}
 static void display13OtherWatch(void*,void*){}
 static void display13BootPlanePublish(void*,void*){}
+static void display13BootHoldLimit(void*,void*){}
 static void *thread_call_allocate(void(*)(void*,void*),void*){static int dummy;return &dummy;}
 static bool hdrRangeNeedsComplete(bool need,void*,const void*){return need;}
 static int hdrDIPSerialize=0;

@@ -20,6 +20,9 @@ static bool display13BootScreenOnPanel() {return display13BootFirmwareStride && 
 static void *display13OtherPlane[3];
 static bool display13OtherOff[3];
 static uint32_t display13OtherRecord[3][3];
+static bool display13LGBootBlackOff;
+static unsigned notes[5];
+static void display13LGBlackNote(unsigned,unsigned what) {++notes[what];}
 // PRODUCTION_ON_BASE
 // PRODUCTION_HARDWARE_ON_BASE
 // PRODUCTION_PLANE_CONTROL
@@ -66,5 +69,20 @@ int main() {
  put(plane,0x120,0x43500000U);
  assert(display13OtherPlaneControl(&access,0,enable,readRegister)==enable);
  assert(delayedCalls);
+ // The watch is armed when the plane goes off, not again while it stays off.
+ display13OtherPlane[0]=nullptr;registers[0x45404/4]=wellsB;registers[0x7119C/4]=0x04195000U;display13OtherOff[0]=false;
+ const auto calls=delayedCalls;
+ assert(display13OtherPlaneControl(&access,0,enable,readRegister)==(enable&~0x80000000U) && delayedCalls==calls+1);
+ assert(display13OtherPlaneControl(&access,0,enable,readRegister)==(enable&~0x80000000U) && delayedCalls==calls+1);
+ assert(notes[4]>=2);
+ // A disable ends the wait and is noted.
+ const auto disables=notes[3];
+ assert(display13OtherPlaneControl(&access,0,enable&~0x80000000U,readRegister)==(enable&~0x80000000U) && notes[3]==disables+1);
+ // -wex-no-lg-boot-black: a plane not yet learned stays on, a learned plane on its own memory still goes off.
+ display13LGBootBlackOff=true;display13OtherOff[0]=false;
+ assert(display13OtherPlaneControl(&access,0,enable,readRegister)==enable && !display13OtherOff[0]);
+ display13OtherPlane[0]=plane;put(plane,0x120,0x04195000U);
+ assert(display13OtherPlaneControl(&access,0,enable,readRegister)==(enable&~0x80000000U));
+ display13LGBootBlackOff=false;
  puts("PASS USB-C plane black until WindowServer draws: boot screen 0, its framebuffer's own memory before and after the first update, real surfaces, unpowered and foreign access");
 }

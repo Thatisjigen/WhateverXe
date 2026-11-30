@@ -58,7 +58,10 @@ struct Power {
  Display13DBUF::State dbuf;Display13WM::Latency latency;Pipe pipe[3];
  struct {uint64_t nativeHz() const {return 800000000;}} clock;
 }display13FBPower;
+static uint32_t display13BootHoldRead(void*,uint32_t,uint32_t v){return v;}
+static uint32_t display13LatchRegister(uint32_t,uint32_t v){return v;}
 static uint64_t display13LineTimePixel(void*,void*,uint64_t hz){return hz;}
+static void display13LatchHeldByBootHold(unsigned,Display13WM::Latch&){}
 struct IORegistryEntry {
  std::map<std::string,std::vector<uint8_t>> records;
  static IORegistryEntry *getRegistryRoot(){static IORegistryEntry root;return &root;}
