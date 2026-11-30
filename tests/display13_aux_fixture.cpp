@@ -41,8 +41,8 @@ unsigned unsafeTransport(void*,unsigned,uint32_t *packet,unsigned,bool){++auxCal
 void waitAUX(unsigned){assert(!locked);}
 void copyAUX(const void *src,void *dst,size_t bytes){memcpy(dst,src,bytes);}
 void stackFail(){assert(false);}
-void auxSetup(Fixture &f,Map &map,unsigned ddi,bool hdmi,unsigned mode){
- setup(f,map,ddi,0,2,20);auto &c=display13FBPower;state.display13FBAUXHooksReady=true;
+void auxSetup(Fixture &f,Map &map,unsigned ddi,bool hdmi,unsigned mode,bool panel=false){
+ setup(f,map,ddi,0,2,20,panel);auto &c=display13FBPower;state.display13FBAUXHooksReady=true;
  if(hdmi){state.adlnOutputWiring.dp=0;state.adlnOutputWiring.hdmi=3;state.adlnOutputWiring.ddc[0]=1;state.adlnOutputWiring.ddc[1]=2;
   assert(Display13FBTopology::apply(f.platform,sizeof(f.platform),f.donor,state.adlnOutputWiring));}
  state.display13AUXControllerSlot=reinterpret_cast<uintptr_t>(&c.controller);put(f.ctl,0xC30,c.lock);
@@ -101,6 +101,20 @@ int main(int argc,char **argv){
    assert(!c.bridge.state.faulted && !c.bridge.nativeAUXRefs(ddi));
   }
  }
+ // -wex-dp-max-hbr2: an admitted read of an external DisplayPort comes back with its maximum link rate bytes (0x0001,
+ // 0x2201) at HBR2 at most. Other addresses, the panel, and every read without the argument keep the transport's bytes.
+ // Ports: Type-C 1-4 and combo A, B as DisplayPort; combo A as the panel; combo B as HDMI.
+ {unsigned lowered=0,kept=0;const unsigned ddis[]={3,4,5,6,0,1,0,1};
+  for(unsigned port=0;port<8;++port)for(bool cap:{false,true})for(unsigned address:{0x0000U,0x2200U,0x0100U}) {
+   const auto ddi=ddis[port];Fixture f(0,0,ddi);Map map;auxSetup(f,map,ddi,port==7,ddi>=3?3:1,port==6);tcOwned=true;tcConnected=true;
+   display13DPMaxHBR2=cap;const auto before=display13LinkRateClamped;uint32_t data[5]{};
+   assert(!XE::wrapDisplay13ReadAUX(f.port,address,data,4));
+   const bool external=port<6,lower=cap && external && address!=0x0100;
+   assert(data[0]==(lower?0x12341478U:0x12345678U) && display13LinkRateClamped==before+(lower?1U:0U));
+   if(cap && address!=0x0100)++(external?lowered:kept);
+  }
+  display13DPMaxHBR2=false;assert(lowered==12 && kept==4);
+  printf("PASS link rate cap through the real read wrapper: %u external DisplayPort reads lowered, %u panel and HDMI reads kept\n",lowered,kept);}
  for(unsigned ddi=0;ddi<2;++ddi)for(bool hdmi:{false,true})for(unsigned mode:{0U,1U})
  for(unsigned op=0;op<3;++op)for(unsigned fault=0;fault<5;++fault){
   Fixture f(0,0,ddi);Map map;auxSetup(f,map,ddi,hdmi,mode);auto &c=display13FBPower;
