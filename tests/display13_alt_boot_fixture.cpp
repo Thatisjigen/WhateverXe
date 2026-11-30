@@ -373,7 +373,7 @@ struct XE {
   // BOOTSTRAP
  }
 } state,*callbackXE=&state;
-static bool display13CoreSaved,display13CoreBootValid,hdrRegsChained,display13SleepIRQOff;
+static bool display13CoreSaved,display13CoreBootValid,hdrRegsChained,display13SleepIRQOff,display13BootResourceDecided,display13BootResourceAfterModeOff;
 static uint32_t display13CoreBoot[20];
 static void display13TCReleaseArm(){}
 static void display13TCReleaseSetup(){}
@@ -392,6 +392,7 @@ static void wrapHDRValidateTiming(){} static void wrapHDRSetupTiming(){} static 
 enum {HDRSGXAlways=1,HDRSGXFramebuffer=2};
 static unsigned hdrSGXMode=0,hdrSGXFramebuffer=0;
 static bool PE_parse_boot_argn(const char*,void*,int){return false;}
+static void display13BootResourceAfterMode(void*,void*,void*,const void*,const void*,uint32_t*){}
 // METHODS
 Fixture *fixture;
 void *lookup(void *port){assert(port==fixture->port);return fixture->path;}
