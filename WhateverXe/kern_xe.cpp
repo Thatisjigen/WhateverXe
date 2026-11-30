@@ -14060,6 +14060,55 @@ static bool scanoutCoherentInstall(KernelPatcher &patcher,size_t index,mach_vm_a
  return ready;
 }
 
+// initResourceInfo's LINEAR arm for the pipe's framebuffer resource while its memory holds the firmware's linear boot screen,
+// as the plane shows it: no Y flag or auxiliary layout, pitch in 512-byte units. X shares that pitch. Nothing changes unless
+// the resource is the native tiled description of exactly that screen.
+static bool display13BootResourceLinear(Display13FBBootIO &io,void *pipe,void *resource,const void *fb,uint32_t control,
+	uint32_t stride,uint32_t size,const Display13FBMemory::Pool &pool,uint32_t surface) {
+	using Display13FBMemory::field;
+	const auto geometry=XELPGeometry::linear(control,stride,size,io.read(0x7018c),io.read(0x701a4));
+	const auto bytes=field<uint32_t>(fb,0x4314);
+	const auto format=(control>>23)&31;
+	const auto tile=field<uint32_t>(resource,0x194);
+	if(!geometry.valid || (control&(1U<<20)) || field<uint8_t>(resource,0xd8)!=4 ||
+	   field<uint32_t>(resource,0x190)!=(format==8?0xc0U:0xd1U) ||
+	   (tile!=2 && tile!=3) || field<uint16_t>(resource,0xb0)!=geometry.width ||
+	   field<uint16_t>(resource,0xb2)!=geometry.height || field<uint64_t>(resource,0xb8)!=geometry.pitch ||
+	   field<uint32_t>(pipe,0x128c)!=geometry.pitch ||
+	   bytes<geometry.pitch*geometry.height || !Display13FBMemory::apertureRange(pool,surface,bytes,0x10000000))return false;
+	auto r=static_cast<uint8_t *>(resource);
+	const uint32_t zero=0,pitch=(geometry.pitch+511)/512,flags=field<uint32_t>(r,0x108)&~(1U<<27);
+	memcpy(r+0x108,&flags,4);memcpy(r+0x188,&pitch,4);memcpy(r+0x194,&zero,4);
+	memcpy(r+0x1bc,&zero,4);memcpy(r+0x1c0,&zero,4);r[0x1ca]|=8;
+	return true;
+}
+// A native mode switch at boot, such as a link retrained to another rate, retires the firmware readout, yet the plane still
+// shows the firmware's boot screen from the framebuffer's base memory: the boot plane keeps the hardware linear with the
+// firmware's pitch until the first real frame. WindowServer's first frames are drawn from this resource, and read through the
+// native tiled description that screen came out as stripes until WindowServer drew its own. So the resource of that memory
+// gets the same LINEAR arm, once per boot and only while the plane shows it linearly. The first resource made after either
+// decision keeps the native tiling. record = WEXBootResourceDecision, 2 in its first field.
+static bool display13BootResourceDecided;
+static void display13BootResourceAfterMode(void *pipe,void *result,void *resource,const void *fb,const void *accel,uint32_t *record) {
+	using Display13FBMemory::field;
+	auto &c=display13FBPower;
+	if(display13BootResourceDecided || !__atomic_load_n(&display13BootLinear,__ATOMIC_ACQUIRE) || !display13BootScreenOnPanel())return;
+	display13BootResourceDecided=true;
+	Display13FBBootIO io{c.map};
+	const auto surface=field<uint32_t>(fb,0x4330);
+	record[0]=2;record[1]=surface;record[2]=field<uint32_t>(resource,0x194);
+	const auto wells=io.read(0x45404);
+	if(c.memoryFaulted || c.clockStopped || c.bridge.state.suspended || c.bridge.state.faulted || c.pipe[0].destroyingPath ||
+	   !Display13FBIRQ::powered(wells,0) || Display13FBMemory::allocatedSlot(c.controller,fb)!=0 || field<void *>(fb,0x4348) ||
+	   field<void *>(pipe,0x388)!=result || field<uint64_t>(pipe,0x12d0)!=surface ||
+	   (field<uint32_t>(accel,0xf28)!=2 && (field<void *>(pipe,0x12a0) || field<void *>(pipe,0x12b8))))return;
+	const auto control=io.read(0x70180),stride=io.read(0x70188),size=io.read(0x70190);
+	if(control==UINT32_MAX || !(control&0x80000000U) || ((control>>10)&7) || stride!=display13BootFirmwareStride ||
+	   io.read(0x7019c)!=surface || io.read(0x701ac)!=surface)return;
+	record[3]=1;
+	if(display13BootResourceLinear(io,pipe,resource,fb,control,stride,size,Display13FBMemory::pool(c.controller),surface))record[4]=1;
+}
+
 // initFramebufferResource has acquired the backing but its caller has not
 // published the resource yet. Serialize with slot return under the owner lock.
 void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
@@ -14074,7 +14123,7 @@ void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
     const auto accel=field<void *>(pipe,0x88);
     if(boot.status==Display13FBMemory::Status::Complete && fb && accel && adlnSharedBinding(c.controller,accel) &&
        field<void *>(pipe,0x98)==fb && field<uint32_t>(pipe,0x284)==field<uint32_t>(fb,0x1dc)) {
-        record[0]=1;record[1]=boot.surface;record[2]=field<uint32_t>(resource,0x194);
+        record[0]=1;record[1]=boot.surface;record[2]=field<uint32_t>(resource,0x194);display13BootResourceDecided=true;
         // A successful resource creation for this FB transfers ownership even
         // when its layout has already changed. Never retry by GPU address.
         Display13FBBootIO io{c.map};
@@ -14091,26 +14140,12 @@ void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
            io.read(0x7019c)==boot.surface && io.read(0x701ac)==boot.surface &&
            io.read(0x70180)==boot.control && io.read(0x70188)==boot.stride && io.read(0x70190)==boot.size) {
             record[3]=1;
-            const auto geometry=XELPGeometry::linear(boot.control,boot.stride,boot.size,io.read(0x7018c),io.read(0x701a4));
-            const auto bytes=field<uint32_t>(fb,0x4314);
-            const auto format=(boot.control>>23)&31;
-            const auto tile=field<uint32_t>(resource,0x194);
-            if(geometry.valid && !(boot.control&(1U<<20)) && field<uint8_t>(resource,0xd8)==4 &&
-               field<uint32_t>(resource,0x190)==(format==8?0xc0U:0xd1U) &&
-               (tile==2 || tile==3) && field<uint16_t>(resource,0xb0)==geometry.width &&
-               field<uint16_t>(resource,0xb2)==geometry.height && field<uint64_t>(resource,0xb8)==geometry.pitch &&
-               field<uint32_t>(pipe,0x128c)==geometry.pitch &&
-               bytes>=geometry.pitch*geometry.height && Display13FBMemory::apertureRange(boot.pool,boot.surface,bytes,0x10000000)) {
-                // Reproduce initResourceInfo's LINEAR arm: no Y flag or
-                // auxiliary layout, pitch in 512-byte units. X shares that pitch.
-                auto r=static_cast<uint8_t *>(resource);
-                const uint32_t zero=0,pitch=(geometry.pitch+511)/512,flags=field<uint32_t>(r,0x108)&~(1U<<27);
-                memcpy(r+0x108,&flags,4);memcpy(r+0x188,&pitch,4);memcpy(r+0x194,&zero,4);
-                memcpy(r+0x1bc,&zero,4);memcpy(r+0x1c0,&zero,4);r[0x1ca]|=8;record[4]=1;
-            }
+            if(display13BootResourceLinear(io,pipe,resource,fb,boot.control,boot.stride,boot.size,boot.pool,boot.surface))record[4]=1;
         }
         boot={};
-    }
+    } else if(fb && accel && adlnSharedBinding(c.controller,accel) &&
+              field<void *>(pipe,0x98)==fb && field<uint32_t>(pipe,0x284)==field<uint32_t>(fb,0x1dc))
+        display13BootResourceAfterMode(pipe,result,resource,fb,accel,record);
     IOLockUnlock(c.lock);
     if(record[0])IORegistryEntry::getRegistryRoot()->setProperty("WEXBootResourceDecision",record,sizeof(record));
     return result;

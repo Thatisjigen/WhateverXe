@@ -118,6 +118,9 @@ void adlnPublishPowerRecord(const char*,uint64_t*){}
 static bool hdrRegsChained;
 static bool hdrRangeNeedsComplete(bool need,void*,const void*){return need;}
 '''
+boundaries+='#include "kern_display13_fb_irq.hpp"\nstatic bool display13BootLinear;static uint32_t display13BootFirmwareStride;\n'+\
+ fn('static bool display13BootScreenOnPanel() {')+'\n'+fn('static bool display13BootResourceLinear(')+'\nstatic bool display13BootResourceDecided;\n'+\
+ fn('static void display13BootResourceAfterMode(')+'\n'
 base=base.replace('static bool display13StopTranscoder(void*){assert(false);return false;}',
                   'static bool display13StopTranscoder(void*);')
 clock_state=re.search(r'struct ComboClockTransaction .*?\} comboClockTransaction;',s,re.S).group()
@@ -274,6 +277,30 @@ void resources(Fixture &f,Map &m) {
  }
  put(accel,0x1470,3U);put(resource,0x194,3U);assert(XE::wrapBootResourceInit(pipe,0,resource)==resource);
  assert(Display13FBMemory::field<unsigned>(resource,0x194)==3);
+ // A native mode switch retired the firmware claim, but the boot plane still scans the firmware's linear screen
+ // at the base memory with its pitch: the resource made then is described linear, once, only in that state.
+ const auto afterMode=[&](bool bootLinear,uint32_t control,uint32_t stride,bool decided,uint32_t wells=0xfc0f) {
+  display13BootResourceDecided=decided;display13BootLinear=bootLinear;display13BootFirmwareStride=120;
+  m.regs[0x45404]=wells;m.regs[0x70180]=control;m.regs[0x70188]=stride;m.regs[0x70190]=memoryResult.size;
+  m.regs[0x7019c]=m.regs[0x701ac]=memoryResult.surface;
+  put(resource,0xb8,uint64_t(7680));put(resource,0x108,0x88000000U);put(resource,0x188,0U);put(resource,0x194,3U);
+  put(pipe,0x284,0U);put(pipe,0x388,resource+0);put(pipe,0x12d0,uint64_t(memoryResult.surface));
+  assert(XE::wrapBootResourceInit(pipe,0,resource)==resource);
+  return Display13FBMemory::field<unsigned>(resource,0x194)==0;
+ };
+ assert(c.firmwarePlane.status==Display13FBMemory::Status::Unavailable);
+ const auto registers=m.regs;
+ if(!accelerator){
+  assert(afterMode(true,memoryResult.control,120,false) && display13BootResourceDecided);
+  assert(Display13FBMemory::field<unsigned>(resource,0x188)==15 && Display13FBMemory::field<unsigned>(resource,0x108)==0x80000000U);
+  assert(!afterMode(true,memoryResult.control,120,true));          // once per boot, after either decision
+  assert(!afterMode(false,memoryResult.control,120,false));        // the plane already shows WindowServer's layout
+  assert(!afterMode(true,memoryResult.control|0x1000U,120,false)); // the hardware plane is tiled
+  assert(!afterMode(true,memoryResult.control,60,false));          // the donor's own pitch
+  assert(!afterMode(true,memoryResult.control,120,false,0x3));      // pipe A's well is off
+ }
+ m.regs=registers;
+ display13BootLinear=false;display13BootFirmwareStride=0;display13BootResourceDecided=false;
 }
 void firstMode(Fixture &f,Map &m) {
  alignas(8) uint8_t timing[0xa0]{};uint32_t params[0xf0/4]{},original[0xf0/4]{};
