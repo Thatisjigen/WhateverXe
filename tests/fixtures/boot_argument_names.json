@@ -201,5 +201,6 @@
   "-wex-no-boot-hold": [],
   "-wex-no-boot-resource-after-mode": [],
   "-wex-no-lg-boot-black": [],
+  "-wex-no-boot-blit-linear": [],
   "-wex-no-edp": []
 }

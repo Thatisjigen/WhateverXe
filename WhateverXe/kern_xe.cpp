@@ -6735,6 +6735,35 @@ static uint32_t display13EDIDBits[3],display13PanelDepthRecord[4];
 static bool display13ScanoutArmed;
 static uint64_t display13ScanoutStart;
 
+// The boot screen copied by WindowServer: display13BootBlitPrepare below.
+static bool display13BootBlitLinearOn;
+static uint32_t display13BootBlitRecord[6];
+static bool display13BootBlitPrepare(void *source,uint32_t (&saved)[6]);
+static void display13BootBlitRestore(void *source,const uint32_t (&saved)[6]);
+static mach_vm_address_t display13BlitCopyOrg;
+static uint32_t display13BlitCopy(void *context,void *event,void *source,void *target,void *rects,uint32_t count) {
+	using Display13FBMemory::field;
+	uint32_t saved[6] {};
+	const bool linear=display13BootBlitPrepare(source,saved);
+	const auto result=FunctionCast(display13BlitCopy,display13BlitCopyOrg)(context,event,source,target,rects,count);
+	if(linear)display13BootBlitRestore(source,saved);
+	return result;
+}
+static void display13BlitCopyInstall(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+	static const uint8_t head[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
+	const char *copy="__ZN16IGAccel2DContext8blitCopyEP12IOAccelEventP16IOAccelResource2S3_P22IOAccel2DBlitRectStrucj";
+	patcher.clearError();
+	patcher.clearError();
+	bool ready=size>0x7000 && patcher.solveSymbol<mach_vm_address_t>(index,copy,address,size)==address+0x6922 &&
+		!memcmp(reinterpret_cast<const void *>(address+0x6922),head,sizeof(head));
+	patcher.clearError();
+	if(ready) {
+		KernelPatcher::RouteRequest route {copy,display13BlitCopy,display13BlitCopyOrg};
+		ready=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
+	}
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BlitCopyReady",ready);
+}
+
 // Sleep, black. From a modeset to WindowServer's next frame the panel's plane stays on its framebuffer's base memory: at wake and
 // whenever the displays are rearranged. That memory holds an old image, the boot logo or a desktop frame, and clearing it would take the
 // aperture, first suspect of an earlier panic. So the plane stays off in that interval and the pipe shows black. Only the
@@ -6917,6 +6946,8 @@ static void display13BootPlanePublish(thread_call_param_t,thread_call_param_t) {
 		IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootHold",display13BootHoldRecord,sizeof(display13BootHoldRecord));
 	if(display13BootHoldDecision[0])
 		IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootHoldDecision",display13BootHoldDecision,sizeof(display13BootHoldDecision));
+	if(display13BootBlitRecord[0])
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootBlit",display13BootBlitRecord,sizeof(display13BootBlitRecord));
 }
 // The boot screen instead of black, once. A USB-C display attached at boot comes up after the panel's first real frame, and the
 // framebuffer then points the panel's plane at its base memory again until WindowServer draws there: the black above turns that
@@ -14299,12 +14330,57 @@ static void display13BootResourceAfterMode(void *pipe,void *result,void *resourc
 	if(display13BootResourceLinear(io,pipe,resource,fb,control,stride,size,Display13FBMemory::pool(c.controller),surface))record[4]=1;
 }
 
+// WindowServer's first frames after a boot mode switch start from a 2D copy of the panel's framebuffer, Y-tiled to Y-tiled,
+// while that memory still holds the firmware's linear boot screen: the blitter copies tile by tile and the logo lands in the
+// new surface as rows of short dashes. A copy from a framebuffer resource of the panel's base memory, any index, before the
+// first real frame reaches the panel, reads its source as linear, for that copy only: the source's description goes back right
+// after. No display register changes, with or without an external display. -wex-no-boot-blit-linear turns it off.
+// WEXDisplay13BootBlit = {copies from such a resource, refused after the first real frame or without a boot screen, refused for
+// tiling, depth or pitch, copies read linear, ms since boot at the last, low word of its source}.
+static void *display13BootFBResources[4];
+static unsigned display13BootFBResourceNext;
+static void display13BootFBResourceNote(void *pipe,uint32_t index,void *resource) {
+	using Display13FBMemory::field;
+	const auto fb=display13FBPower.pipe[0].memoryFramebuffer;
+	if(!pipe || !resource || !fb || field<void *>(pipe,0x98)!=fb || field<uint64_t>(pipe,0x12d0)!=field<uint32_t>(fb,0x4330))return;
+	__atomic_store_n(&display13BootFBResources[__atomic_fetch_add(&display13BootFBResourceNext,1U,__ATOMIC_ACQ_REL)%arrsize(display13BootFBResources)],
+		resource,__ATOMIC_RELEASE);
+}
+static bool display13BootBlitPrepare(void *source,uint32_t (&saved)[6]) {
+	using Display13FBMemory::field;
+	if(!display13BootBlitLinearOn || !source)return false;
+	bool known=false;
+	for(const auto &resource:display13BootFBResources)if(__atomic_load_n(&resource,__ATOMIC_ACQUIRE)==source)known=true;
+	if(!known)return false;
+	auto &rec=display13BootBlitRecord;++rec[0];
+	if(__atomic_load_n(&display13BootFirstFrameTime,__ATOMIC_ACQUIRE) || !display13BootScreenOnPanel()) {++rec[1];return false;}
+	const auto tile=field<uint32_t>(source,0x194);
+	const uint64_t pitch=uint64_t(display13BootFirmwareStride)*64;
+	if((tile!=2 && tile!=3) || field<uint8_t>(source,0xd8)!=4 || field<uint64_t>(source,0xb8)!=pitch) {++rec[2];return false;}
+	// initResourceInfo's LINEAR arm, as display13BootResourceLinear writes it.
+	auto r=static_cast<uint8_t *>(source);
+	memcpy(&saved[0],r+0x108,4);memcpy(&saved[1],r+0x188,4);memcpy(&saved[2],r+0x194,4);
+	memcpy(&saved[3],r+0x1bc,4);memcpy(&saved[4],r+0x1c0,4);saved[5]=r[0x1ca];
+	const uint32_t zero=0,units=static_cast<uint32_t>((pitch+511)/512),flags=saved[0]&~(1U<<27);
+	memcpy(r+0x108,&flags,4);memcpy(r+0x188,&units,4);memcpy(r+0x194,&zero,4);
+	memcpy(r+0x1bc,&zero,4);memcpy(r+0x1c0,&zero,4);r[0x1ca]|=8;
+	uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+	++rec[3];rec[4]=static_cast<uint32_t>(ns/1000000);rec[5]=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(source));
+	return true;
+}
+static void display13BootBlitRestore(void *source,const uint32_t (&saved)[6]) {
+	auto r=static_cast<uint8_t *>(source);
+	memcpy(r+0x108,&saved[0],4);memcpy(r+0x188,&saved[1],4);memcpy(r+0x194,&saved[2],4);
+	memcpy(r+0x1bc,&saved[3],4);memcpy(r+0x1c0,&saved[4],4);r[0x1ca]=static_cast<uint8_t>(saved[5]);
+}
+
 // initFramebufferResource has acquired the backing but its caller has not
 // published the resource yet. Serialize with slot return under the owner lock.
 void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
     using Display13FBMemory::field;
     const auto result=FunctionCast(wrapBootResourceInit,callbackXE->orgBootResourceInit)(pipe,index,resource);
     auto &c=display13FBPower;
+    if(result && c.lock) {IOLockLock(c.lock);display13BootFBResourceNote(pipe,index,resource);IOLockUnlock(c.lock);}
     if(!result || index || !c.lock || !pipe || !resource)return result;
     IOLockLock(c.lock);
     auto fb=c.pipe[0].memoryFramebuffer;
@@ -14579,6 +14655,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
  if(checkKernelArgument("-wex-reset-trace") || !checkKernelArgument("-wex-no-reset-recover"))
   gpuResetTraceInstall(patcher,index,address,size);
  if(!checkKernelArgument("-wex-no-scanout-coherent"))scanoutCoherentInstall(patcher,index,address,size);
+ display13BootBlitLinearOn=display13FramebufferRequested && !checkKernelArgument("-wex-no-boot-blit-linear");
+ if(display13BootBlitLinearOn)display13BlitCopyInstall(patcher,index,address,size);
    // Serialize only the two direct stores in detectEDRAM. The original
    // forcewake and 1000ms sleep remain outside the shared gate.
    {

@@ -118,7 +118,7 @@ void adlnPublishPowerRecord(const char*,uint64_t*){}
 static bool hdrRegsChained;
 static bool hdrRangeNeedsComplete(bool need,void*,const void*){return need;}
 '''
-boundaries+='#include "kern_display13_fb_irq.hpp"\nstatic bool display13BootLinear,display13BootResourceAfterModeOff;static uint32_t display13BootFirmwareStride;\n'+\
+boundaries+='#include "kern_display13_fb_irq.hpp"\nstatic bool display13BootLinear,display13BootResourceAfterModeOff;static uint32_t display13BootFirmwareStride;\nstatic void display13BootFBResourceNote(void*,uint32_t,void*){}\n'+\
  fn('static bool display13BootScreenOnPanel() {')+'\n'+fn('static bool display13BootResourceLinear(')+'\nstatic bool display13BootResourceDecided;\n'+\
  fn('static void display13BootResourceAfterMode(')+'\n'
 base=base.replace('static bool display13StopTranscoder(void*){assert(false);return false;}',
