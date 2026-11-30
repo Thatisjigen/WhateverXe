@@ -6774,6 +6774,29 @@ static void display13BlitCopyInstall(KernelPatcher &patcher,size_t index,mach_vm
 // WEXDisplay13PlaneBlack = {writes turned off, flips that put back the cached enable, turned on by the watch, PIPE_BOTTOM_COLOR_A}.
 static void *display13PanelPlane;
 static bool display13PlaneOff;
+// The panel's black below turns pipe A's primary off and leaves its cursor alone on the pipe, and pipe A with its cursor alone
+// underruns until the primary comes back: unplugging a USB-C display gave 68 underrun events in about a second. While the black
+// holds the primary off, a cursor enable on pipe A waits too, kept aside and written back, armed, right after the primary's
+// update or by the watch. A cursor disable passes and ends the wait. -wex-no-cursor-black turns it off.
+// WEXDisplay13CursorBlack = {cursor enables kept aside, disables while waiting, written back with the primary, by the watch}.
+static bool display13CursorBlackOff,display13PrimaryBlack,display13CursorHeldOn;
+static uint32_t display13CursorHeld,display13CursorBlackRecord[4];
+static uint32_t display13CursorWhileBlack(uint32_t value) {
+	if(display13CursorBlackOff || !__atomic_load_n(&display13PrimaryBlack,__ATOMIC_ACQUIRE))return value;
+	if(!(value&0x27U)) {
+		if(__atomic_exchange_n(&display13CursorHeldOn,false,__ATOMIC_ACQ_REL))++display13CursorBlackRecord[1];
+		return value;
+	}
+	display13CursorHeld=value;__atomic_store_n(&display13CursorHeldOn,true,__ATOMIC_RELEASE);++display13CursorBlackRecord[0];
+	return value&~0x27U;
+}
+// The primary is back: the cursor kept aside returns with its base written again, which arms it for the primary's frame.
+template<class Read,class Write> static void display13CursorRelease(Read read,Write write,unsigned slot) {
+	__atomic_store_n(&display13PrimaryBlack,false,__ATOMIC_RELEASE);
+	if(!__atomic_exchange_n(&display13CursorHeldOn,false,__ATOMIC_ACQ_REL))return;
+	write(0x70080,display13CursorHeld);write(0x70084,read(0x70084));
+	++display13CursorBlackRecord[slot];
+}
 static thread_call_t display13PlaneWatchCall;
 static uint32_t display13PlaneRecord[4];
 // The boot screen instead of black, once: display13BootAgainBegin below.
@@ -6800,9 +6823,11 @@ static void display13PlaneWatch(thread_call_param_t,thread_call_param_t) {
 			reg(0x7019C)=reg(0x7019C);
 			++display13PlaneRecord[2];
 		}
+		display13CursorRelease([&](uint32_t r) {return static_cast<uint32_t>(reg(r));},[&](uint32_t r,uint32_t v) {reg(r)=v;},3);
 	}
 	IOLockUnlock(c.lock);
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13PlaneBlack",display13PlaneRecord,sizeof(display13PlaneRecord));
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13CursorBlack",display13CursorBlackRecord,sizeof(display13CursorBlackRecord));
 }
 static uint32_t display13PanelPlaneControl(uint32_t value) {
 	const auto plane=__atomic_load_n(&display13PanelPlane,__ATOMIC_ACQUIRE);
@@ -6814,6 +6839,7 @@ static uint32_t display13PanelPlaneControl(uint32_t value) {
 		return value;
 	}
 	__atomic_store_n(&display13PlaneOff,true,__ATOMIC_RELEASE);
+	__atomic_store_n(&display13PrimaryBlack,true,__ATOMIC_RELEASE);
 	++display13PlaneRecord[0];
 	uint64_t deadline;clock_interval_to_deadline(30,kSecondScale,&deadline);
 	thread_call_enter_delayed(display13PlaneWatchCall,deadline);
@@ -7178,6 +7204,7 @@ static void display13BootPlaneFirstFrame(Display13RegisterRead read,Display13Reg
 	if(display13BootPlaneCall)thread_call_enter(display13BootPlaneCall);
 }
 void XE::wrapDisplay13PlaneUpdate(void *plane,bool arm) {
+	bool cursorBack=false;
 	if(Display13FBMemory::field<uint32_t>(plane,0x98)==0x70180) {
 		const auto fb=Display13FBMemory::field<const void *>(plane,0x68);
 		if(fb && Display13FBMemory::field<uint32_t>(plane,0x120)!=Display13FBMemory::field<uint32_t>(fb,0x4330)) {
@@ -7205,6 +7232,7 @@ void XE::wrapDisplay13PlaneUpdate(void *plane,bool arm) {
 				auto &control=*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(plane)+0x100);
 				if(!(control&0x80000000U)) {control|=0x80000000U;++display13PlaneRecord[1];}
 			}
+			cursorBack=__atomic_load_n(&display13PrimaryBlack,__ATOMIC_ACQUIRE);
 		}
 	} else if(const auto n=display13OtherPipe(Display13FBMemory::field<uint32_t>(plane,0x98));n<3) {
 		__atomic_store_n(&display13OtherPlane[n],plane,__ATOMIC_RELEASE);
@@ -7215,6 +7243,12 @@ void XE::wrapDisplay13PlaneUpdate(void *plane,bool arm) {
 		}
 	}
 	FunctionCast(wrapDisplay13PlaneUpdate,callbackXE->orgDisplay13PlaneUpdate)(plane,arm);
+	if(cursorBack && display13FBPower.access) {
+		const auto access=display13FBPower.access;
+		const auto read=reinterpret_cast<Display13RegisterRead>(callbackXE->orgDisplay13GMBusRead);
+		const auto write=reinterpret_cast<Display13RegisterWrite>(callbackXE->orgDisplay13GMBusWrite);
+		display13CursorRelease([&](uint32_t r) {return read(access,r);},[&](uint32_t r,uint32_t v) {write(access,r,v);},2);
+	}
 }
 
 void XE::wrapDisplay13FBProcessDE(IOService *controller,uint32_t *pipe,uint32_t *aux,uint32_t *hotplug) {
@@ -8582,6 +8616,7 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
             display13BootHoldOff=checkKernelArgument("-wex-no-boot-hold");
             display13BootResourceAfterModeOff=checkKernelArgument("-wex-no-boot-resource-after-mode");
             display13LGBootBlackOff=checkKernelArgument("-wex-no-lg-boot-black");
+            display13CursorBlackOff=checkKernelArgument("-wex-no-cursor-black");
         }
         if(black && !display13BootHoldCall)display13BootHoldCall=thread_call_allocate(display13BootHoldLimit,nullptr);
         __atomic_store_n(&display13BootPlaneReady,black && display13BootPlaneCall,__ATOMIC_RELEASE);
@@ -9702,6 +9737,7 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
            access==display13FBPower.access && cursorBase && Display13FBMemory::field<uintptr_t>(access,0x50)==cursorBase)
             value=Display13Cursor::controlWrite(reg,value);
     }
+    if(reg==0x70080 && access==display13FBPower.access)value=display13CursorWhileBlack(value);
     if(reg==0x70180)value=display13PanelPlaneControl(value);
     else if(const auto n=display13OtherPipe(static_cast<uint32_t>(reg));n<3)
         value=display13OtherPlaneControl(access,n,value,reinterpret_cast<uint32_t (*)(void *,uint64_t)>(callbackXE->orgDisplay13GMBusRead));
