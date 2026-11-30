@@ -9177,6 +9177,25 @@ bool XE::processDisplay13FramebufferOutput(KernelPatcher &patcher,size_t index,m
     return complete;
 }
 
+// -wex-dp-max-hbr2: an external DisplayPort sink reads HBR2 at most, in its receiver capabilities (DPCD 0x0001) and in the
+// extended ones a DP 1.4 sink adds (0x2201), which the donor's getDPCDInfo reads and prefers. Neither the donor nor
+// displaypolicyd then proposes HBR3: for a cable or an extension that does not carry HBR3 cleanly. A sink that reads HBR2 or
+// less keeps its value, and the panel is left alone. WEXDisplay13LinkRateCap = {highest rate code, values lowered}.
+static bool display13DPMaxHBR2;
+static uint32_t display13LinkRateClamped;
+static unsigned display13ClampLinkRate(uint32_t address,uint8_t *data,uint32_t length) {
+	unsigned lowered=0;const uint32_t rates[]={0x0001,0x2201};
+	if(data)for(const auto reg:rates)if(reg>=address && reg-address<length && data[reg-address]>0x14) {
+		data[reg-address]=0x14;++lowered;
+	}
+	return lowered;
+}
+static bool display13LinkRateCapSerialize(void *,void *,OSSerialize *serializer) {
+	const uint32_t r[]={0x14,__atomic_load_n(&display13LinkRateClamped,__ATOMIC_RELAXED)};
+	auto out=OSData::withBytes(r,sizeof(r));if(!out)return false;
+	const bool result=out->serialize(serializer);out->release();return result;
+}
+
 // The native get/put AUX methods return void. Gate the actual HAL transfer
 // after get, then recheck the public operation after put so neither failure
 // becomes successful DPCD/EDID data. No ACK/status or retry policy is emulated.
@@ -9204,6 +9223,13 @@ bool XE::processDisplay13FramebufferAUX(KernelPatcher &patcher,size_t index,mach
  for(unsigned i=0;i<arrsize(Display13Handoff::currentRateCalls);++i)
   display13CurrentRateCallers[i]=display13FBAUXHooksReady ?
       Display13Handoff::currentRateCalls[i].returnAddress(address,address+offsets[0]) : 0;
+ if(display13FBAUXHooksReady) {
+  auto root=IORegistryEntry::getRegistryRoot();
+  display13DPMaxHBR2=checkKernelArgument("-wex-dp-max-hbr2");
+  if(display13DPMaxHBR2)if(auto live=OSSerializer::forTarget(nullptr,display13LinkRateCapSerialize)) {
+   root->setProperty("WEXDisplay13LinkRateCap",live);live->release();
+  }
+ }
  return display13FBAUXHooksReady;
 }
 
@@ -9256,6 +9282,14 @@ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_
  auto s=callbackXE;
  const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
  const auto result=readDisplay13AUX(port,address,data,length);
+ if(!result && display13DPMaxHBR2 && data) {
+  auto &c=display13FBPower;
+  IOLockLock(c.lock);
+  const auto ddi=display13AUXReady(port,false) ? Display13FBMemory::field<uint32_t *>(port,0x548)[0] : 7;
+  IOLockUnlock(c.lock);
+  if(ddi<7 && (s->adlnOutputWiring.dp&(1U<<ddi)) && !(s->adlnOutputWiring.panel&(1U<<ddi)))
+   __atomic_add_fetch(&display13LinkRateClamped,display13ClampLinkRate(address,static_cast<uint8_t *>(data),length),__ATOMIC_RELAXED);
+ }
  constexpr uint32_t linkBWSet=0x100;
  if(result || !data || address>linkBWSet || linkBWSet-address>=length ||
     (caller!=s->display13CurrentRateCallers[0] && caller!=s->display13CurrentRateCallers[1]))return result;

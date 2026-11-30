@@ -17,7 +17,7 @@ def method(name):
         raise ValueError(f'missing production method XE::{name}')
     return match[0]
 
-functions='\n'.join(method(name) for name in [
+functions=s[s.index('static bool display13DPMaxHBR2;'):s.index('static bool display13LinkRateCapSerialize(')]+'\n'.join(method(name) for name in [
  'display13SSTPort', 'display13HDMIPort', 'display13MainLinkAUX',
  'wrapDisplay13EnablePort', 'wrapDisplay13DisablePort',
  'wrapDisplay13SignalLevels', 'wrapDisplay13TrainingPattern',
@@ -35,6 +35,10 @@ base=base.replace('struct Display13FBSSTIO {','using Display13FBBootIO=Display13
 header=(r/'WhateverXe/kern_xe.hpp').read_text()
 extra=header[header.index(' bool display13FBAUXHooksReady'):header.index(' mach_vm_address_t orgDisplay13TrainingPattern')]
 base=base.replace('struct XE {',r'''
+static bool checkKernelArgument(const char*){return false;}
+static bool display13LinkRateCapSerialize(void*,void*,void*){return false;}
+struct OSSerializer { static OSSerializer *forTarget(void*,bool(*)(void*,void*,void*)){return nullptr;} void release(){} };
+struct IORegistryEntry { static IORegistryEntry *getRegistryRoot(){static IORegistryEntry r;return &r;} void setProperty(const char*,OSSerializer*){} };
 using mach_vm_address_t=uintptr_t;
 template<class T,size_t N> constexpr size_t arrsize(const T (&)[N]) { return N; }
 struct KernelPatcher {

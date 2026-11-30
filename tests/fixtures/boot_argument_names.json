@@ -204,5 +204,6 @@
   "-wex-no-boot-blit-linear": [],
   "-wex-no-cursor-black": [],
   "-wex-no-scanout-flush": [],
+  "-wex-dp-max-hbr2": [],
   "-wex-no-edp": []
 }
