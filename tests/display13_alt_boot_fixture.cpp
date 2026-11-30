@@ -395,6 +395,9 @@ static unsigned hdrSGXMode=0,hdrSGXFramebuffer=0;
 static bool PE_parse_boot_argn(const char*,void*,int){return false;}
 static void display13BootResourceAfterMode(void*,void*,void*,const void*,const void*,uint32_t*){}
 static void display13BootFBResourceNote(void*,uint32_t,void*){}
+static int display13ScanoutFlushOn=1;
+static uintptr_t display13FlushPhys,display13ValidPage,display13AtInterrupt;
+static int display13ABSerialize=0;
 // METHODS
 Fixture *fixture;
 void *lookup(void *port){assert(port==fixture->port);return fixture->path;}

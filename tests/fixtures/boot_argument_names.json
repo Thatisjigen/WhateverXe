@@ -203,5 +203,6 @@
   "-wex-no-lg-boot-black": [],
   "-wex-no-boot-blit-linear": [],
   "-wex-no-cursor-black": [],
+  "-wex-no-scanout-flush": [],
   "-wex-no-edp": []
 }
