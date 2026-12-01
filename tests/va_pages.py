@@ -8,7 +8,7 @@ from pathlib import Path
 import argparse,hashlib,re,subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
 ap=argparse.ArgumentParser();ap.add_argument('donor',nargs='?',type=Path);ap.add_argument('--intel-gen12',type=Path);ap.add_argument('--metal',type=Path)
-ap.add_argument('--adapter',type=Path);ap.add_argument('--igc',type=Path);ap.add_argument('--coredisplay',type=Path);args=ap.parse_args()
+ap.add_argument('--adapter',type=Path);ap.add_argument('--igc',type=Path);ap.add_argument('--coredisplay',type=Path);ap.add_argument('--adapter046',type=Path);args=ap.parse_args()
 s=(root/'WhateverXe/kern_va_pages.hpp').read_text()
 production=s[s.index('static mach_vm_address_t vaOriginalPage;'):]
 header=(root/'WhateverXe/kern_local_va_vfe.hpp').read_text()
@@ -129,6 +129,31 @@ else:
  # A synthetic page carrying the destructor's short-format block where the driver has it.
  teardown=bytearray((i*89+43)%256 for i in range(4096));teardown[teardownSite:teardownSite+len(teardownNative)]=teardownNative
  teardownHeader=teardownHeader[:teardownIdentity.start(1)]+','.join(hex(v) for v in hashlib.sha256(teardown).digest())+teardownHeader[teardownIdentity.end(1):]
+# The adapter of WhateverXe Graphics 0.4.6: the compute state check, the comparison and its helper, each on a page of its own.
+limit046Header=(root/'WhateverXe/kern_xe_adapter_page_046.hpp').read_text()
+hash046Header=(root/'WhateverXe/kern_xe_adapter_hash_page_046.hpp').read_text()
+def bytesOf(text,name):return bytes(int(v,0) for v in re.sub(r'//[^\n]*','',re.search(name+r'\[\]\{([^}]+)\}',text)[1]).split(','))
+l46Identity=re.search(r'ReferenceSHA256\[\]\[32\]\{\{([^}]+)\}\}',limit046Header);l46Native=bytesOf(limit046Header,'Native')
+l46Site=int(re.search(r'Site=(0x[0-9a-f]+)',limit046Header)[1],16);l46Offset=int(re.search(r'FileOffset=(0x[0-9a-f]+)',limit046Header)[1],16)
+c46Identity=re.search(r'CallSHA256\[\]\[32\]\{\{([^}]+)\}\}',hash046Header);h46Identity=re.search(r'HelperSHA256\[\]\[32\]\{\{([^}]+)\}\}',hash046Header)
+c46Native=bytesOf(hash046Header,'CallNative');h46Corrected=bytesOf(hash046Header,'HelperCorrected')
+c46Site=int(re.search(r'CallSite=(0x[0-9a-f]+)',hash046Header)[1],16);h46Site=int(re.search(r'HelperSite=(0x[0-9a-f]+)',hash046Header)[1],16)
+# The same corrected digest beside both helpers: the compiler file does not change with the adapter.
+assert h46Corrected[0x50:0x70]==bytesOf(hashHeader,'HelperCorrected')[0x50:0x70]
+if args.adapter046:
+ image=args.adapter046.read_bytes();call046=image[0:0x1000];limit046=image[l46Offset:l46Offset+4096];helper046=image[0x2000:0x3000]
+ assert hashlib.sha256(limit046).digest()==bytes(int(v,0) for v in l46Identity[1].split(',')) and limit046[l46Site:l46Site+len(l46Native)]==l46Native
+ assert hashlib.sha256(call046).digest()==bytes(int(v,0) for v in c46Identity[1].split(',')) and call046[c46Site:c46Site+len(c46Native)]==c46Native
+ assert hashlib.sha256(helper046).digest()==bytes(int(v,0) for v in h46Identity[1].split(',')) and not any(helper046[h46Site:h46Site+len(h46Corrected)])
+else:
+ # Synthetic pages carrying the replaced bytes, and zeros where the helper goes.
+ limit046=bytearray((i*71+19)%256 for i in range(4096));limit046[l46Site:l46Site+len(l46Native)]=l46Native
+ call046=bytearray((i*73+23)%256 for i in range(4096));call046[c46Site:c46Site+len(c46Native)]=c46Native
+ helper046=bytearray((i*79+29)%256 for i in range(4096));helper046[h46Site:h46Site+len(h46Corrected)]=bytes(len(h46Corrected))
+ limit046Header=limit046Header[:l46Identity.start(1)]+','.join(hex(v) for v in hashlib.sha256(limit046).digest())+limit046Header[l46Identity.end(1):]
+ hash046Header=hash046Header[:c46Identity.start(1)]+','.join(hex(v) for v in hashlib.sha256(call046).digest())+hash046Header[c46Identity.end(1):]
+ h46Identity=re.search(r'HelperSHA256\[\]\[32\]\{\{([^}]+)\}\}',hash046Header)
+ hash046Header=hash046Header[:h46Identity.start(1)]+','.join(hex(v) for v in hashlib.sha256(helper046).digest())+hash046Header[h46Identity.end(1):]
 panelHeader=(root/'WhateverXe/kern_cd_panel_depth_page.hpp').read_text()
 panelIdentity=re.search(r'ReferenceSHA256\[\]\[32\]\{\{([^}]+)\}\}',panelHeader)
 panelNative=bytes(int(n,0) for n in re.sub(r'//[^\n]*','',re.search(r'Native\[\]\{([^}]+)\}',panelHeader)[1]).split(','))
@@ -174,6 +199,8 @@ code=r'''
 #include "kern_mtl_barrier_page.hpp"
 #include "kern_local_va_teardown.hpp"
 #include "kern_cd_panel_depth_page.hpp"
+#include "kern_xe_adapter_page_046.hpp"
+#include "kern_xe_adapter_hash_page_046.hpp"
 #include "kern_xelp_platform.hpp"
 #include "kern_xelp_os.hpp"
 #include <cassert>
@@ -204,8 +231,9 @@ static std::vector<uint8_t> read(const char*p){std::ifstream f(p,std::ios::binar
 static void walker(void*,uint32_t*x,uint32_t*y,unsigned i){*x=16+i;*y=32+i;}
 template<class T>void put(uint8_t*p,unsigned o,T v){memcpy(p+o,&v,sizeof(v));}
 int main(int argc,char**argv){
- assert(argc==15);auto page=read(argv[1]),safe=read(argv[2]),pixel=read(argv[3]),mps=read(argv[4]),slm=read(argv[5]),limit=read(argv[8]),simd=read(argv[9]),maxPage=read(argv[10]),addcPage=read(argv[11]),helperPage=read(argv[12]),teardown=read(argv[13]),panelPage=read(argv[14]);
- assert(panelPage.size()==4096);
+ assert(argc==18);auto page=read(argv[1]),safe=read(argv[2]),pixel=read(argv[3]),mps=read(argv[4]),slm=read(argv[5]),limit=read(argv[8]),simd=read(argv[9]),maxPage=read(argv[10]),addcPage=read(argv[11]),helperPage=read(argv[12]),teardown=read(argv[13]),panelPage=read(argv[14]);
+ auto limit046=read(argv[15]),call046=read(argv[16]),helper046=read(argv[17]);
+ assert(panelPage.size()==4096 && limit046.size()==4096 && call046.size()==4096 && helper046.size()==4096);
  assert(page.size()==4096 && safe.size()==4096 && pixel.size()==4096 && mps.size()==4096 && slm.size()==4096 && limit.size()==4096 && simd.size()==4096 && maxPage.size()==4096 && addcPage.size()==4096 && helperPage.size()==4096 && teardown.size()==4096);unsigned cases=0;
  const bool haveImage=strcmp(argv[6],"-"),haveMetal=strcmp(argv[7],"-");
  KernelPatcher patcher;IOPCIDevice gpu;
@@ -641,6 +669,55 @@ int main(int argc,char**argv){
   for(unsigned i=0;i<4096;++i)changed+=corrected[i]!=panelPage[i];assert(changed==23 && sizeof(CoreDisplayPanelDepth::Corrected)==23);
  }
  printf("PASS: %u CoreDisplay built-in display depth page cases: its own switch, validated executable pages only, mutation race, independence from the other pages; 23 bytes change\n",panelCases);
+ // The adapter of Graphics 0.4.6: its compute state check under the thread limit's switch, its comparison and helper under
+ // the compiler carry's switch, each a page of its own.
+ unsigned adapter046Cases=0;
+ for(unsigned which=0;which<3;++which)for(unsigned condition=0;condition<11;++condition){
+  const auto &source=which==0?limit046:which==1?call046:helper046;
+  auto data=source;racePage=data.data();originalCalls=0;adapterHashCall=adapterHashHelper=false;
+  vaVFEPages=vaL3Pages=vaSafePages=vaPixelPages=mpsPluginPages=slmClassPages=computeLimitPages=simdChoicePages=pow2MaxPages=addcAlignPages=adapterHashPages=barrierFlagPages=hevcTeardownPages=panelDepthPages=0;
+  validation=condition==1?0x7:0xf;taint=condition==2?1:0;nxValue=condition==3?1:0;
+  writeOK=condition!=4;race=condition==5;vaPageHookReady=condition!=9;
+  computeLimitReady=which==0?condition!=6:condition!=10;addcAlignReady=which==0?condition!=10:condition!=6;
+  vaGen12Enabled=vaSafeEnabled=vaPixelEnabled=mpsPluginOffReady=slmClassReady=simdChoiceReady=pow2MaxReady=barrierFlagReady=hevcTeardownReady=panelDepthReady=condition!=10;
+  if(condition==7)data[64]^=1;
+  int valid=-1,t=-1,nx=-1;
+  const uint64_t base=which==0?XeAdapterComputeLimit046::FileOffset:which==1?XeAdapterBackendHash046::CallOffset:XeAdapterBackendHash046::HelperOffset;
+  const uint64_t offset=base+(condition==8?4096:0);
+  vaValidatePage((void*)1,(void*)2,offset,data.data(),&valid,&t,&nx);
+  assert(originalCalls==1 && !writing && valid==validation && t==taint && nx==nxValue);
+  const bool patched=condition==0 || condition==9 || condition==10;
+  assert(computeLimitPages==(which==0 && patched?1U:0U) && adapterHashPages==(which!=0 && patched?1U:0U));
+  assert(adapterHashCall==(which==1 && patched) && adapterHashHelper==(which==2 && patched));
+  assert(!addcAlignPages && !pow2MaxPages && !simdChoicePages && !slmClassPages && !mpsPluginPages && !panelDepthPages && !hevcTeardownPages && !barrierFlagPages);
+  if(patched){auto expected=source;
+   if(which==0)memcpy(expected.data()+XeAdapterComputeLimit046::Site,XeAdapterComputeLimit046::Corrected,sizeof(XeAdapterComputeLimit046::Corrected));
+   if(which==1)memcpy(expected.data()+XeAdapterBackendHash046::CallSite,XeAdapterBackendHash046::CallCorrected,sizeof(XeAdapterBackendHash046::CallCorrected));
+   if(which==2)memcpy(expected.data()+XeAdapterBackendHash046::HelperSite,XeAdapterBackendHash046::HelperCorrected,sizeof(XeAdapterBackendHash046::HelperCorrected));
+   assert(data==expected);}
+  else if(condition!=5 && condition!=7)assert(data==source);
+  ++adapter046Cases;
+ }
+ computeLimitReady=addcAlignReady=panelDepthReady=hevcTeardownReady=barrierFlagReady=pow2MaxReady=simdChoiceReady=slmClassReady=mpsPluginOffReady=vaPageHookReady=vaGen12Enabled=vaSafeEnabled=vaPixelEnabled=true;writeOK=true;race=false;validation=15;taint=nxValue=0;
+ {
+  // In order, with this adapter: the compiler's page stays as shipped until the comparison and the helper are corrected.
+  adapterHashCall=adapterHashHelper=false;addcAlignPages=adapterHashPages=0;int valid=-1,t=-1,nx=-1;
+  auto compiler=addcPage;racePage=compiler.data();vaValidatePage((void*)1,(void*)2,IGCAddcAlign::FileOffset,compiler.data(),&valid,&t,&nx);
+  assert(compiler==addcPage && !addcAlignPages);
+  auto first=call046;racePage=first.data();vaValidatePage((void*)1,(void*)2,XeAdapterBackendHash046::CallOffset,first.data(),&valid,&t,&nx);
+  auto third=helper046;racePage=third.data();vaValidatePage((void*)1,(void*)2,XeAdapterBackendHash046::HelperOffset,third.data(),&valid,&t,&nx);
+  racePage=compiler.data();vaValidatePage((void*)1,(void*)2,IGCAddcAlign::FileOffset,compiler.data(),&valid,&t,&nx);
+  assert(adapterHashCall && adapterHashHelper && addcAlignPages==1 && adapterHashPages==2 && compiler!=addcPage);
+ }
+ // The pages of the earlier adapter and of this one: no correction takes another's.
+ assert(!XeAdapterComputeLimit::matches(limit046.data(),4096,XeAdapterComputeLimit::FileOffset,true,false));
+ assert(!XeAdapterBackendHash::matchesCall(call046.data(),4096,XeAdapterBackendHash::CallOffset,true,false));
+ assert(!XeAdapterComputeLimit::matches(call046.data(),4096,XeAdapterComputeLimit::FileOffset,true,false));
+ assert(!XeAdapterBackendHash::matchesHelper(helper046.data(),4096,XeAdapterBackendHash::HelperOffset,true,false));
+ assert(!XeAdapterComputeLimit046::matches(limit.data(),4096,XeAdapterComputeLimit046::FileOffset,true,false));
+ assert(!XeAdapterBackendHash046::matchesCall(limit.data(),4096,XeAdapterBackendHash046::CallOffset,true,false));
+ assert(!XeAdapterBackendHash046::matchesHelper(helperPage.data(),4096,XeAdapterBackendHash046::HelperOffset,true,false));
+ printf("PASS: %u adapter pages of Graphics 0.4.6: the compute state check under its switch, the comparison and the helper under the compiler carry's, three pages; the compiler after both\n",adapter046Cases);
  if(haveMetal){
   // The real function, corrected and called: it returns false at once, without reading the bundle's Info.plist.
   auto image=read(argv[7]);assert(image.size()>=MetalSLMClass::FileOffset+4096);
@@ -841,6 +918,8 @@ with tempfile.TemporaryDirectory(prefix='wex-va-pages-') as tmp:
  (p/'kern_xe_adapter_hash_page.hpp').write_text(hashHeader);(p/'helper.bin').write_bytes(helperPage)
  (p/'kern_local_va_teardown.hpp').write_text(teardownHeader);(p/'teardown.bin').write_bytes(teardown)
  (p/'kern_cd_panel_depth_page.hpp').write_text(panelHeader);(p/'panel.bin').write_bytes(panel)
+ (p/'kern_xe_adapter_page_046.hpp').write_text(limit046Header);(p/'limit046.bin').write_bytes(limit046)
+ (p/'kern_xe_adapter_hash_page_046.hpp').write_text(hash046Header);(p/'call046.bin').write_bytes(call046);(p/'helper046.bin').write_bytes(helper046)
  (p/'page.bin').write_bytes(page);(p/'safe.bin').write_bytes(safe);(p/'pixel.bin').write_bytes(pixel);(p/'test.cpp').write_text(code)
  extra=[]
  if args.intel_gen12:
@@ -852,4 +931,5 @@ with tempfile.TemporaryDirectory(prefix='wex-va-pages-') as tmp:
   extra=['-DINTEL_GEN12_ORACLE','-I'+str(args.intel_gen12),str(p/'oracle.cpp')]
  subprocess.run(['clang++','-arch','x86_64','-std=c++17','-O1','-g','-I'+str(root/'WhateverXe'),str(p/'test.cpp'),'-o',str(p/'test')]+extra,check=True)
  subprocess.run([str(p/'test'),str(p/'page.bin'),str(p/'safe.bin'),str(p/'pixel.bin'),str(p/'mps.bin'),str(p/'slm.bin'),
-  str(args.donor.resolve()) if args.donor else '-',str(args.metal.resolve()) if args.metal else '-',str(p/'limit.bin'),str(p/'simd.bin'),str(p/'max.bin'),str(p/'addc.bin'),str(p/'helper.bin'),str(p/'teardown.bin'),str(p/'panel.bin')],check=True)
+  str(args.donor.resolve()) if args.donor else '-',str(args.metal.resolve()) if args.metal else '-',str(p/'limit.bin'),str(p/'simd.bin'),str(p/'max.bin'),str(p/'addc.bin'),str(p/'helper.bin'),str(p/'teardown.bin'),str(p/'panel.bin'),
+  str(p/'limit046.bin'),str(p/'call046.bin'),str(p/'helper046.bin')],check=True)
