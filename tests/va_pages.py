@@ -8,7 +8,7 @@ from pathlib import Path
 import argparse,hashlib,re,subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
 ap=argparse.ArgumentParser();ap.add_argument('donor',nargs='?',type=Path);ap.add_argument('--intel-gen12',type=Path);ap.add_argument('--metal',type=Path)
-ap.add_argument('--adapter',type=Path);ap.add_argument('--igc',type=Path);args=ap.parse_args()
+ap.add_argument('--adapter',type=Path);ap.add_argument('--igc',type=Path);ap.add_argument('--coredisplay',type=Path);args=ap.parse_args()
 s=(root/'WhateverXe/kern_va_pages.hpp').read_text()
 production=s[s.index('static mach_vm_address_t vaOriginalPage;'):]
 header=(root/'WhateverXe/kern_local_va_vfe.hpp').read_text()
@@ -129,6 +129,19 @@ else:
  # A synthetic page carrying the destructor's short-format block where the driver has it.
  teardown=bytearray((i*89+43)%256 for i in range(4096));teardown[teardownSite:teardownSite+len(teardownNative)]=teardownNative
  teardownHeader=teardownHeader[:teardownIdentity.start(1)]+','.join(hex(v) for v in hashlib.sha256(teardown).digest())+teardownHeader[teardownIdentity.end(1):]
+panelHeader=(root/'WhateverXe/kern_cd_panel_depth_page.hpp').read_text()
+panelIdentity=re.search(r'ReferenceSHA256\[\]\[32\]\{\{([^}]+)\}\}',panelHeader)
+panelNative=bytes(int(n,0) for n in re.sub(r'//[^\n]*','',re.search(r'Native\[\]\{([^}]+)\}',panelHeader)[1]).split(','))
+panelSite=int(re.search(r'Site=(0x[0-9a-f]+)',panelHeader)[1],16);panelOffset=int(re.search(r'FileOffset=(0x[0-9a-f]+)',panelHeader)[1],16)
+if args.coredisplay:
+ # The main file of the dyld shared cache: the page with get_display_device_info's model check must be the one the header names.
+ with open(args.coredisplay,'rb') as cache:cache.seek(panelOffset);panel=cache.read(4096)
+ assert hashlib.sha256(panel).digest()==bytes(int(n,0) for n in panelIdentity[1].split(','))
+ assert panel[panelSite:panelSite+len(panelNative)]==panelNative
+else:
+ # A synthetic page carrying the model check where CoreDisplay has it.
+ panel=bytearray((i*97+53)%256 for i in range(4096));panel[panelSite:panelSite+len(panelNative)]=panelNative
+ panelHeader=panelHeader[:panelIdentity.start(1)]+','.join(hex(v) for v in hashlib.sha256(panel).digest())+panelHeader[panelIdentity.end(1):]
 if args.donor:
  data=args.donor.read_bytes();page=data[0x2c000:0x2d000];assert hashlib.sha256(page).digest()==expected
  safe=data[0x786000:0x787000];assert hashlib.sha256(safe).digest()==bytes(int(n,0) for n in first[1].split(','))
@@ -160,6 +173,7 @@ code=r'''
 #include "kern_xe_adapter_hash_page.hpp"
 #include "kern_mtl_barrier_page.hpp"
 #include "kern_local_va_teardown.hpp"
+#include "kern_cd_panel_depth_page.hpp"
 #include "kern_xelp_platform.hpp"
 #include "kern_xelp_os.hpp"
 #include <cassert>
@@ -190,7 +204,8 @@ static std::vector<uint8_t> read(const char*p){std::ifstream f(p,std::ios::binar
 static void walker(void*,uint32_t*x,uint32_t*y,unsigned i){*x=16+i;*y=32+i;}
 template<class T>void put(uint8_t*p,unsigned o,T v){memcpy(p+o,&v,sizeof(v));}
 int main(int argc,char**argv){
- assert(argc==14);auto page=read(argv[1]),safe=read(argv[2]),pixel=read(argv[3]),mps=read(argv[4]),slm=read(argv[5]),limit=read(argv[8]),simd=read(argv[9]),maxPage=read(argv[10]),addcPage=read(argv[11]),helperPage=read(argv[12]),teardown=read(argv[13]);
+ assert(argc==15);auto page=read(argv[1]),safe=read(argv[2]),pixel=read(argv[3]),mps=read(argv[4]),slm=read(argv[5]),limit=read(argv[8]),simd=read(argv[9]),maxPage=read(argv[10]),addcPage=read(argv[11]),helperPage=read(argv[12]),teardown=read(argv[13]),panelPage=read(argv[14]);
+ assert(panelPage.size()==4096);
  assert(page.size()==4096 && safe.size()==4096 && pixel.size()==4096 && mps.size()==4096 && slm.size()==4096 && limit.size()==4096 && simd.size()==4096 && maxPage.size()==4096 && addcPage.size()==4096 && helperPage.size()==4096 && teardown.size()==4096);unsigned cases=0;
  const bool haveImage=strcmp(argv[6],"-"),haveMetal=strcmp(argv[7],"-");
  KernelPatcher patcher;IOPCIDevice gpu;
@@ -233,19 +248,23 @@ int main(int argc,char**argv){
   prepareVAPages(patcher,&gpu,profile,renderer);assert(hevcTeardownReady==(profile.admitted() && (bits&4) && routeOK));
   prepareVAPages(patcher,&gpu,profile,renderer,false,false,false,false,false,false,false,true);
   assert(!hevcTeardownReady && barrierFlagReady==(profile.admitted() && (bits&4) && routeOK) && slmClassReady==(scope && (bits&4) && routeOK));
+  // CoreDisplay's built-in display depth: every GPU this kext drives on Tahoe, like the adapter, and its own switch.
+  assert(panelDepthReady==(profile.admitted() && (bits&4) && routeOK));
+  prepareVAPages(patcher,&gpu,profile,renderer,false,false,false,false,false,false,false,false,true);
+  assert(!panelDepthReady && hevcTeardownReady==(profile.admitted() && (bits&4) && routeOK));
   assert(vaPageHookReady==(scope && renderer && (bits&4) && routeOK));++cases;
  }
  kernel=Tahoe;routeOK=true;
- prepareVAPages(patcher,nullptr,XELP::identify(0xa7a08086,0x04),true);assert(!vaPageHookReady && !vaGen12Enabled && !vaPixelEnabled && !mpsPluginOffReady && !slmClassReady && !computeLimitReady && !simdChoiceReady && !pow2MaxReady && !addcAlignReady && !barrierFlagReady && !hevcTeardownReady);++cases;
+ prepareVAPages(patcher,nullptr,XELP::identify(0xa7a08086,0x04),true);assert(!vaPageHookReady && !vaGen12Enabled && !vaPixelEnabled && !mpsPluginOffReady && !slmClassReady && !computeLimitReady && !simdChoiceReady && !pow2MaxReady && !addcAlignReady && !barrierFlagReady && !hevcTeardownReady && !panelDepthReady);++cases;
  prepareVAPages(patcher,&gpu,XELP::identify(0x46808086,0x0c),true);assert(!vaPageHookReady && !vaSafeEnabled && !vaPixelEnabled && !slmClassReady && !simdChoiceReady);
  assert(mpsPluginOffReady==XELP::identify(0x46808086,0x0c).admitted() && pow2MaxReady==XELP::identify(0x46808086,0x0c).admitted());
  assert(addcAlignReady==XELP::identify(0x46808086,0x0c).admitted() && barrierFlagReady==XELP::identify(0x46808086,0x0c).admitted());
- assert(hevcTeardownReady==XELP::identify(0x46808086,0x0c).admitted());++cases;
+ assert(hevcTeardownReady==XELP::identify(0x46808086,0x0c).admitted() && panelDepthReady==XELP::identify(0x46808086,0x0c).admitted());++cases;
  for(const char *servicing:{"Darwin Kernel Version 25.6.0: other date; root:xnu-new/RELEASE_X86_64","Darwin Kernel Version 25.7.2: future date; root:xnu-next/RELEASE_X86_64"}) {
   version=servicing;prepareVAPages(patcher,&gpu,XELP::identify(0xa7a08086,0x04),true);assert(vaPageHookReady && vaGen12Enabled && vaSafeEnabled && vaPixelEnabled);++cases;
  }
  version="Darwin Kernel Version 24.6.0: Mon Jul 14 11:28:17 PDT 2025; root:xnu-11417.140.69~1/RELEASE_X86_64";
- prepareVAPages(patcher,&gpu,XELP::identify(0xa7a08086,0x04),true);assert(!vaPageHookReady && !vaGen12Enabled && !vaSafeEnabled && !vaPixelEnabled && !mpsPluginOffReady && !slmClassReady && !computeLimitReady && !simdChoiceReady && !pow2MaxReady && !addcAlignReady && !barrierFlagReady && !hevcTeardownReady);++cases;
+ prepareVAPages(patcher,&gpu,XELP::identify(0xa7a08086,0x04),true);assert(!vaPageHookReady && !vaGen12Enabled && !vaSafeEnabled && !vaPixelEnabled && !mpsPluginOffReady && !slmClassReady && !computeLimitReady && !simdChoiceReady && !pow2MaxReady && !addcAlignReady && !barrierFlagReady && !hevcTeardownReady && !panelDepthReady);++cases;
  prepareVAPages(patcher,&gpu,XELP::identify(0xa7a08086,0x04),false);assert(!vaPageHookReady && !vaGen12Enabled && !vaSafeEnabled && !vaPixelEnabled);++cases;
  version=tahoe;prepareVAPages(patcher,&gpu,XELP::identify(0xa7a08086,0x04),false);assert(!vaPageHookReady && slmClassReady && simdChoiceReady && pow2MaxReady && addcAlignReady && barrierFlagReady && hevcTeardownReady);++cases;
  prepareVAPages(patcher,&gpu,XELP::identify(0xa7a08086,0x04),true);assert(vaPageHookReady && vaGen12Enabled && vaSafeEnabled && vaPixelEnabled && slmClassReady);
@@ -591,6 +610,37 @@ int main(int argc,char**argv){
   for(unsigned i=0;i<4096;++i)changed+=corrected[i]!=teardown[i];assert(changed==47);
  }
  printf("PASS: %u HEVC decoder teardown page cases: its own switch, validated executable pages only, mutation race, independence from the other switches; 47 bytes change\n",teardownCases);
+ // The page of CoreDisplay with get_display_device_info's model check. Its switch alone decides.
+ unsigned panelCases=0;
+ for(unsigned condition=0;condition<11;++condition){
+  auto data=panelPage;racePage=data.data();originalCalls=0;
+  vaVFEPages=vaL3Pages=vaSafePages=vaPixelPages=mpsPluginPages=slmClassPages=computeLimitPages=simdChoicePages=pow2MaxPages=addcAlignPages=adapterHashPages=barrierFlagPages=hevcTeardownPages=panelDepthPages=0;
+  validation=condition==1?0x7:0xf;taint=condition==2?1:0;nxValue=condition==3?1:0;
+  writeOK=condition!=4;race=condition==5;panelDepthReady=condition!=6;vaPageHookReady=condition!=9;
+  vaGen12Enabled=vaSafeEnabled=vaPixelEnabled=mpsPluginOffReady=slmClassReady=computeLimitReady=simdChoiceReady=pow2MaxReady=addcAlignReady=barrierFlagReady=hevcTeardownReady=condition!=10;
+  if(condition==7)data[64]^=1;
+  int valid=-1,t=-1,nx=-1;
+  const uint64_t offset=CoreDisplayPanelDepth::FileOffset+(condition==8?4096:0);
+  vaValidatePage((void*)1,(void*)2,offset,data.data(),&valid,&t,&nx);
+  assert(originalCalls==1 && !writing && valid==validation && t==taint && nx==nxValue);
+  const bool patched=condition==0 || condition==9 || condition==10;
+  assert(panelDepthPages==(patched?1U:0U) && !hevcTeardownPages && !barrierFlagPages && !addcAlignPages && !adapterHashPages && !pow2MaxPages && !simdChoicePages && !computeLimitPages);
+  assert(!slmClassPages && !mpsPluginPages && !vaVFEPages && !vaL3Pages && !vaSafePages && !vaPixelPages);
+  if(patched){auto expected=panelPage;memcpy(expected.data()+CoreDisplayPanelDepth::Site,CoreDisplayPanelDepth::Corrected,sizeof(CoreDisplayPanelDepth::Corrected));
+   assert(data==expected);assert(!CoreDisplayPanelDepth::matches(data.data(),4096,offset,true,false));}
+  else if(condition!=5 && condition!=7)assert(data==panelPage);
+  ++panelCases;
+ }
+ panelDepthReady=hevcTeardownReady=barrierFlagReady=addcAlignReady=pow2MaxReady=simdChoiceReady=computeLimitReady=slmClassReady=mpsPluginOffReady=vaPageHookReady=vaGen12Enabled=vaSafeEnabled=vaPixelEnabled=true;writeOK=true;race=false;validation=15;taint=nxValue=0;
+ // Pages of the other images: no correction takes another's.
+ for(const auto *other:{&page,&safe,&pixel,&simd,&slm,&mps,&limit,&maxPage,&addcPage,&helperPage,&teardown})assert(!CoreDisplayPanelDepth::matches(other->data(),4096,CoreDisplayPanelDepth::FileOffset,true,false));
+ assert(!LocalVAHEVCTeardown::matches(panelPage.data(),4096,LocalVAHEVCTeardown::FileOffset,true,false) && !MetalMPSPlugin::matches(panelPage.data(),4096,MetalMPSPlugin::FileOffset,true,false));
+ {
+  // The 23 bytes of the model check, every one of them different.
+  unsigned changed=0;auto corrected=panelPage;CoreDisplayPanelDepth::apply(corrected.data());
+  for(unsigned i=0;i<4096;++i)changed+=corrected[i]!=panelPage[i];assert(changed==23 && sizeof(CoreDisplayPanelDepth::Corrected)==23);
+ }
+ printf("PASS: %u CoreDisplay built-in display depth page cases: its own switch, validated executable pages only, mutation race, independence from the other pages; 23 bytes change\n",panelCases);
  if(haveMetal){
   // The real function, corrected and called: it returns false at once, without reading the bundle's Info.plist.
   auto image=read(argv[7]);assert(image.size()>=MetalSLMClass::FileOffset+4096);
@@ -790,6 +840,7 @@ with tempfile.TemporaryDirectory(prefix='wex-va-pages-') as tmp:
  (p/'kern_igc_addc_page.hpp').write_text(addcHeader);(p/'addc.bin').write_bytes(addcPage)
  (p/'kern_xe_adapter_hash_page.hpp').write_text(hashHeader);(p/'helper.bin').write_bytes(helperPage)
  (p/'kern_local_va_teardown.hpp').write_text(teardownHeader);(p/'teardown.bin').write_bytes(teardown)
+ (p/'kern_cd_panel_depth_page.hpp').write_text(panelHeader);(p/'panel.bin').write_bytes(panel)
  (p/'page.bin').write_bytes(page);(p/'safe.bin').write_bytes(safe);(p/'pixel.bin').write_bytes(pixel);(p/'test.cpp').write_text(code)
  extra=[]
  if args.intel_gen12:
@@ -801,4 +852,4 @@ with tempfile.TemporaryDirectory(prefix='wex-va-pages-') as tmp:
   extra=['-DINTEL_GEN12_ORACLE','-I'+str(args.intel_gen12),str(p/'oracle.cpp')]
  subprocess.run(['clang++','-arch','x86_64','-std=c++17','-O1','-g','-I'+str(root/'WhateverXe'),str(p/'test.cpp'),'-o',str(p/'test')]+extra,check=True)
  subprocess.run([str(p/'test'),str(p/'page.bin'),str(p/'safe.bin'),str(p/'pixel.bin'),str(p/'mps.bin'),str(p/'slm.bin'),
-  str(args.donor.resolve()) if args.donor else '-',str(args.metal.resolve()) if args.metal else '-',str(p/'limit.bin'),str(p/'simd.bin'),str(p/'max.bin'),str(p/'addc.bin'),str(p/'helper.bin'),str(p/'teardown.bin')],check=True)
+  str(args.donor.resolve()) if args.donor else '-',str(args.metal.resolve()) if args.metal else '-',str(p/'limit.bin'),str(p/'simd.bin'),str(p/'max.bin'),str(p/'addc.bin'),str(p/'helper.bin'),str(p/'teardown.bin'),str(p/'panel.bin')],check=True)
