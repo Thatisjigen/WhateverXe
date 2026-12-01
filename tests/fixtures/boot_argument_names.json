@@ -166,9 +166,9 @@
   "-wex-no-hdr-modes": [
     "-wex-hdr-modes"
   ],
-  "-wex-no-hdr-sgx": [
-    "-wex-hdr-sgx"
-  ],
+  "-wex-no-hdr-sgx": [],
+  "-wex-hdr-sgx": [],
+  "wexhdrfb": [],
   "-wex-no-scanout-coherent": [
     "-wex-scanout-coherent"
   ],

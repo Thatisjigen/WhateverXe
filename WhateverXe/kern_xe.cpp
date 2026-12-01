@@ -6,6 +6,7 @@
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
+#include <pexpert/pexpert.h>
 #include <os/log.h>
 //
 //  kern_xe.cpp
@@ -96,6 +97,7 @@ void endTGLBootMode(void *path) {
 #include "kern_adls_boot.hpp"
 #include "kern_tgl_combo_signal.hpp"
 #include "kern_tgl_panel_depth.hpp"
+#include "kern_tgl_hdr_edid.hpp"
 #include "kern_xelp_panel_power.hpp"
 #include "kern_display13_panel.hpp"
 #include "kern_tgl_pcode_gate.hpp"
@@ -6730,6 +6732,90 @@ static uint32_t display13ReplayPulse(Display13FBIRQIO &io) {
 // right: by framebuffer, from the EDID injected for that connector (AAPLnn,override-no-connect), else from what the framebuffer reads. Its own modes it checks with
 // getPixelInformation, so that refuses the deeper depth too. WEXDisplay13PanelDepth = {depths hidden or refused, bits of FB0, FB1, FB2}.
 static uint32_t display13EDIDBits[3],display13PanelDepthRecord[4];
+// "SGX" in the sysctl's text (wrapHDRLeaf7Names) turns EDR on for every display at once, so it goes only to a boot with a display that takes HDR.
+// What decides is what the frontend saw of each framebuffer: IOFramebuffer's connection check ('cena'), made at start and at every hotplug, and
+// the CTA-861 extensions of the EDID read through the framebuffer. A base block from another display starts its extensions again.
+// hdrOnline: 1 checked, 2 connected. hdrEDID: extensions the base block declares | blocks read (bit 0 block 2) <<8 | PQ and HLG <<16.
+static uint8_t hdrOnline[3];
+static uint32_t hdrEDID[3],hdrEDIDIdentity[3],hdrOnlineTime[3],hdrEDIDTime[3];
+static uint32_t hdrPortReads,hdrPortTransfers,hdrPortTime;
+static bool hdrObserved;
+enum HDRSGXMode : uint32_t {HDRSGXDisplays,HDRSGXAlways,HDRSGXFramebuffer};
+static uint32_t hdrSGXMode=HDRSGXDisplays,hdrSGXFramebuffer=~0U;
+static uintptr_t hdrSGXSelfPid,hdrSGXSelfName;
+static uint32_t hdrMilliseconds() {
+    uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return static_cast<uint32_t>(ns/1000000);
+}
+static uint32_t adlnFrontendIndex(IOService *fb) {
+    return fb && fb->getMetaClass()->getClassSize()>=0x4B90 ? Display13FBMemory::field<uint32_t>(fb,0x1DC) : ~0U;
+}
+static void hdrObserveOnline(uint32_t index,bool online) {
+    if(index>=arrsize(hdrOnline))return;
+    __atomic_store_n(&hdrOnlineTime[index],hdrMilliseconds(),__ATOMIC_RELAXED);
+    __atomic_store_n(&hdrOnline[index],static_cast<uint8_t>(online ? 3 : 1),__ATOMIC_RELAXED);
+}
+static void hdrObserveEDID(uint32_t index,uint32_t block,const uint8_t *data) {
+    if(index>=arrsize(hdrEDID) || !block || block>9 || !data)return;
+    auto state=__atomic_load_n(&hdrEDID[index],__ATOMIC_RELAXED);
+    if(block==1) {
+        uint32_t identity=2166136261U;
+        for(unsigned i=0;i<128;++i)identity=(identity^data[i])*16777619U;
+        if(identity!=hdrEDIDIdentity[index]) {hdrEDIDIdentity[index]=identity;state=0;}
+        state=(state&~0xFFU)|data[126];
+    } else {
+        if(block==2)state&=0xFFU; // a new walk through the extensions
+        state|=(1U<<(block-2))<<8|static_cast<uint32_t>(TGLHDREDID::transfers(data,128))<<16;
+    }
+    __atomic_store_n(&hdrEDIDTime[index],hdrMilliseconds(),__ATOMIC_RELAXED);
+    __atomic_store_n(&hdrEDID[index],state,__ATOMIC_RELAXED);
+}
+// The ports' own reads of extension blocks, for the record only: they say whether a declaration was there to see before the framebuffers' reads.
+static void hdrObservePortEDID(uint32_t block,const uint8_t *data) {
+    if(block<2 || !data)return;
+    __atomic_fetch_or(&hdrPortTransfers,static_cast<uint32_t>(TGLHDREDID::transfers(data,128)),__ATOMIC_RELAXED);
+    __atomic_store_n(&hdrPortTime,hdrMilliseconds(),__ATOMIC_RELAXED);
+    __atomic_add_fetch(&hdrPortReads,1,__ATOMIC_RELAXED);
+}
+// The answer for one read of the sysctl. "SGX" with a connected framebuffer whose EDID declares PQ or HLG; -wex-hdr-sgx always; wexhdrfb=N
+// with framebuffer N connected; as before when the frontend is not observed. CoreDisplay reads the sysctl once per process and WindowServer
+// enables EDR from it at its start, so WindowServer's answer stands for every later reader until another WindowServer reads: a display
+// connected after its start gets HDR from the next one.
+// WEXHDRSGXFirst, the boot's first read, and WEXHDRSGXWindowServer, the read whose answer stands = {1, mode (+0x100 without the frontend's
+// observation), wexhdrfb, answer, pid, ms since boot, reads so far, per framebuffer: hdrOnline | hdrEDID <<8, per framebuffer the ms of its
+// last connection check, then of its last EDID block, extension blocks read by the ports | their PQ and HLG <<24, ms of the last one, process name}.
+static uint64_t hdrSGXServer=~0ULL; // WindowServer's pid <<1 | its answer
+static uint32_t hdrSGXReads;
+static bool hdrSGXFirst;
+static bool hdrSGXRead() {
+    const bool observed=__atomic_load_n(&hdrObserved,__ATOMIC_RELAXED);
+    uint32_t r[22] {1,hdrSGXMode|(observed ? 0 : 0x100U),hdrSGXFramebuffer};
+    bool any=false;
+    for(unsigned i=0;i<arrsize(hdrOnline);++i) {
+        const uint32_t online=__atomic_load_n(&hdrOnline[i],__ATOMIC_RELAXED),edid=__atomic_load_n(&hdrEDID[i],__ATOMIC_RELAXED);
+        r[7+i]=online|(edid&0xFFFFFFU)<<8;
+        r[10+i]=__atomic_load_n(&hdrOnlineTime[i],__ATOMIC_RELAXED);r[13+i]=__atomic_load_n(&hdrEDIDTime[i],__ATOMIC_RELAXED);
+        if((online&2) && (hdrSGXMode==HDRSGXFramebuffer ? i==hdrSGXFramebuffer : (edid>>16&(TGLHDREDID::PQ|TGLHDREDID::HLG))!=0))any=true;
+    }
+    bool answer=hdrSGXMode==HDRSGXAlways || !observed || any;
+    const int pid=hdrSGXSelfPid ? reinterpret_cast<int (*)()>(hdrSGXSelfPid)() : -1;
+    char name[17] {};
+    if(hdrSGXSelfName)reinterpret_cast<void (*)(char *,int)>(hdrSGXSelfName)(name,sizeof(name));
+    const auto served=__atomic_load_n(&hdrSGXServer,__ATOMIC_ACQUIRE);
+    const bool server=pid>0 && !strcmp(name,"WindowServer") && (served==~0ULL || served>>1!=static_cast<uint32_t>(pid));
+    if(server)__atomic_store_n(&hdrSGXServer,static_cast<uint64_t>(static_cast<uint32_t>(pid))<<1|answer,__ATOMIC_RELEASE);
+    else if(served!=~0ULL)answer=served&1;
+    const auto reads=__atomic_add_fetch(&hdrSGXReads,1,__ATOMIC_RELAXED);
+    const bool first=!__atomic_exchange_n(&hdrSGXFirst,true,__ATOMIC_ACQ_REL);
+    if(first || server) {
+        r[3]=answer;r[4]=static_cast<uint32_t>(pid);r[5]=hdrMilliseconds();r[6]=reads;
+        r[16]=(__atomic_load_n(&hdrPortReads,__ATOMIC_RELAXED)&0xFFFFFFU)|__atomic_load_n(&hdrPortTransfers,__ATOMIC_RELAXED)<<24;
+        r[17]=__atomic_load_n(&hdrPortTime,__ATOMIC_RELAXED);
+        memcpy(&r[18],name,16);
+        if(first)IORegistryEntry::getRegistryRoot()->setProperty("WEXHDRSGXFirst",r,sizeof(r));
+        if(server)IORegistryEntry::getRegistryRoot()->setProperty("WEXHDRSGXWindowServer",r,sizeof(r));
+    }
+    return answer;
+}
 
 // The power restore of a wake, once the sleep's power override has armed it: the USB-C wake hold counts its 4 s from it.
 static bool display13ScanoutArmed;
@@ -8828,7 +8914,7 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
         }
         __atomic_store_n(&display13BootPlaneReady,black && display13BootPlaneCall,__ATOMIC_RELEASE);
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13HookRoutes",(routed?2U:0U)|(depth?8U:0U)|(depth==2?16U:0U)|(black?32U:0U),32);
-        // HDR. On unless -wex-no-hdr-modes and -wex-no-hdr-sgx turn its two parts off, each its own step. WEXHDRReady: 1 the donor's validation, 4 its modeset, 8 the packet and 16 its way back to SDR (-wex-hdr-modes), 2 the sysctl's text (-wex-hdr-sgx).
+        // HDR. On unless -wex-no-hdr-modes and -wex-no-hdr-sgx turn its two parts off, each its own step. WEXHDRReady: 1 the donor's validation, 4 its modeset, 8 the packet and 16 its way back to SDR (-wex-hdr-modes), 2 the sysctl's text (hdrSGXRead says when).
         uint32_t hdrReady=0;
         if(!checkKernelArgument("-wex-no-hdr-modes")) {
             const char *validate="__ZN21AppleIntelFramebuffer22validateDetailedTimingEPvy";
@@ -8863,6 +8949,10 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
             if(auto live=OSSerializer::forTarget(nullptr,hdrDIPSerialize)) {IORegistryEntry::getRegistryRoot()->setProperty("WEXHDRDIP",live);live->release();}
         }
         if(!checkKernelArgument("-wex-no-hdr-sgx")) {
+            if(checkKernelArgument("-wex-hdr-sgx"))hdrSGXMode=HDRSGXAlways;
+            else if(PE_parse_boot_argn("wexhdrfb",&hdrSGXFramebuffer,sizeof(hdrSGXFramebuffer)))hdrSGXMode=HDRSGXFramebuffer;
+            hdrSGXSelfPid=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_selfpid");patcher.clearError();
+            hdrSGXSelfName=patcher.solveSymbol(KernelPatcher::KernelID,"_proc_selfname");patcher.clearError();
             KernelPatcher::RouteRequest names("_cpuid_get_leaf7_feature_names",wrapHDRLeaf7Names,orgHDRLeaf7Names);
             if(patcher.routeMultiple(KernelPatcher::KernelID,&names,1))hdrReady|=2;
             patcher.clearError();
@@ -8959,6 +9049,7 @@ bool XE::processDisplay13FramebufferOutput(KernelPatcher &patcher,size_t index,m
         {frontend[3].symbol,wrapDisplay13FBDDC,orgDisplay13FBDDC}
     };
     const bool ready=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);patcher.clearError();
+    __atomic_store_n(&hdrObserved,ready,__ATOMIC_RELAXED);
     IORegistryEntry::getRegistryRoot()->setProperty("N97FBGMBusObservationReady",ready);
     bool comboReady=true;
     if(ready) {
@@ -10233,6 +10324,7 @@ uint32_t XE::wrapAlderLakeNConnectionAttr(IOService *fb,int connection,uint32_t 
     adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Attr","Entry",r);
     const auto result=FunctionCast(wrapAlderLakeNConnectionAttr,callbackXE->orgAlderLakeNConnectionAttr)(fb,connection,attribute,value);
     r[5]=result;r[6]=!result && value ? *value : 0;adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Attr","Last",r);
+    if(attribute=='cena' && !result && value)hdrObserveOnline(adlnFrontendIndex(fb),*value!=0);
     if(attribute=='cena' || attribute=='enab' || attribute=='flgs') {
         char key[64];snprintf(key,sizeof(key),"N97FBAttr%u_%08x",static_cast<uint32_t>(r[2]),attribute);
         IORegistryEntry::getRegistryRoot()->setProperty(key,r,sizeof(r));
@@ -10247,6 +10339,7 @@ uint32_t XE::wrapDisplay13FBDDC(IOService *fb,int connection,uint32_t block,uint
     if(!result && block==1 && data && length && *length>=128 && index<arrsize(display13EDIDBits)) {
         display13EDIDBits[index]=TGLPanelDepth::maximum(data,128);display13PanelDepthRecord[1+index]=display13EDIDBits[index];
     }
+    if(!result && data && length && *length>=128)hdrObserveEDID(adlnFrontendIndex(fb),block,data);
     return result;
 }
 static uint32_t display13DisplayBits(IOService *fb) {
@@ -10277,12 +10370,15 @@ uint32_t XE::wrapDisplay13FBPixelInfo(IOService *fb,int mode,int depth,int apert
 }
 // macOS refuses HDR on an external display twice before the donor has any say. CoreDisplay's CGXIsHDRSupported, and EnableEDR with it, takes "SGX"
 // in machdep.cpu.leaf7_features as the sign of Skylake or later, and client CPUs of this age no longer have it. Only the text of that sysctl changes here,
-// its one caller in the kernel; no CPU feature does. Then AGDP's validateMode refuses an HDR timing unless bit 3 of its copy of DPCD 0x2210 is set for the
+// its one caller in the kernel; no CPU feature does. EnableEDR is global, though: with it CoreDisplay takes a built-in panel that declares no HDR into EDR
+// at login and at every lock, its backlight doubled and its framebuffers made again, a flash each time. So "SGX" is there only when hdrSGXRead says so.
+// Then AGDP's validateMode refuses an HDR timing unless bit 3 of its copy of DPCD 0x2210 is set for the
 // port, and it reads that register for the built-in port alone: an external port always fails, whatever the sink declares. The donor does not look at
 // dynamicRange when it validates, so AGDP judges the timing as SDR and WindowServer gets its HDR10 back. WEXHDRValidate = {HDR10 timings seen, accepted, last result}.
 static uint32_t hdrValidateRecord[3];
 char *XE::wrapHDRLeaf7Names(uint64_t features,char *buffer,uint32_t length) {
-    return FunctionCast(wrapHDRLeaf7Names,callbackXE->orgHDRLeaf7Names)(features|(1ULL<<2),buffer,length); // CPUID_LEAF7_FEATURE_SGX
+    if(hdrSGXRead())features|=1ULL<<2; // CPUID_LEAF7_FEATURE_SGX
+    return FunctionCast(wrapHDRLeaf7Names,callbackXE->orgHDRLeaf7Names)(features,buffer,length);
 }
 uint32_t XE::wrapHDRValidateTiming(IOService *fb,void *description,unsigned long long size) {
     const auto original=FunctionCast(wrapHDRValidateTiming,callbackXE->orgHDRValidateTiming);
@@ -10353,6 +10449,7 @@ uint32_t XE::wrapAlderLakeNPortDDC(OSObject *port,uint32_t block,uint8_t *data,b
     auto root=IORegistryEntry::getRegistryRoot();if(selected)root->setProperty("N97FBPortDDCEntry",r,sizeof(r));
     const auto result=FunctionCast(wrapAlderLakeNPortDDC,callbackXE->orgAlderLakeNPortDDC)(port,block,data,force);r[3]=result;
     cachePanelDepth(port,block,data,result);
+    if(!result)hdrObservePortEDID(block,data);
     if(selected) {
         if(!result && data && (block==1 || block==2)) {
             uint32_t sum=0;for(unsigned i=0;i<128;++i)sum+=data[i];r[4]=sum&255;
