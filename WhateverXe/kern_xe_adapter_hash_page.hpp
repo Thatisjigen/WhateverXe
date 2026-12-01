@@ -7,6 +7,9 @@
 // compiler service of a boot therefore loaded the compiler, corrected its page, and every compiler service started
 // after it refused the compiler: no new Metal pipeline could be built on the GPU until the next boot.
 // The check accepts both digests, the shipped file and the shipped file with that one byte corrected, and nothing else.
+// The compiler's page is corrected only once both pages here are (kern_va_pages.hpp). The adapter runs this check before
+// it loads the compiler, so in the first compiler service both are corrected before the compiler's page is first
+// executed; another adapter, whose pages do not match, keeps the compiler as shipped.
 // The comparison in _verified, on the adapter's first page, calls a helper placed in the zero padding at the end of
 // the adapter's __TEXT segment, on its third page. The helper compares the digest with the shipped value, still read
 // from the adapter's own constant, and with the corrected one stored beside it.

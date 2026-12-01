@@ -372,7 +372,7 @@ int main(int argc,char**argv){
  // compute state correction, then the helper on its third page. The compiler carry switch decides both.
  unsigned hashCases=0;
  for(unsigned both=0;both<2;++both)for(unsigned condition=0;condition<11;++condition){
-  auto data=limit;racePage=data.data();originalCalls=0;
+  auto data=limit;racePage=data.data();originalCalls=0;adapterHashCall=adapterHashHelper=false;
   vaVFEPages=vaL3Pages=vaSafePages=vaPixelPages=mpsPluginPages=slmClassPages=computeLimitPages=simdChoicePages=pow2MaxPages=addcAlignPages=adapterHashPages=0;
   validation=condition==1?0x7:0xf;taint=condition==2?1:0;nxValue=condition==3?1:0;
   writeOK=condition!=4;race=condition==5;addcAlignReady=condition!=6;computeLimitReady=both;vaPageHookReady=condition!=9;
@@ -384,6 +384,7 @@ int main(int argc,char**argv){
   assert(originalCalls==1 && !writing && valid==validation && t==taint && nx==nxValue);
   const bool hashed=condition==0 || condition==9 || condition==10,limited=both && (hashed || condition==6);
   assert(adapterHashPages==(hashed?1U:0U) && computeLimitPages==(limited?1U:0U) && !addcAlignPages && !pow2MaxPages && !simdChoicePages);
+  assert(adapterHashCall==hashed && !adapterHashHelper);
   assert(!slmClassPages && !mpsPluginPages && !vaVFEPages && !vaL3Pages && !vaSafePages && !vaPixelPages);
   if(hashed || limited){auto expected=limit;
    if(limited)memcpy(expected.data()+XeAdapterComputeLimit::Site,XeAdapterComputeLimit::Corrected,sizeof(XeAdapterComputeLimit::Corrected));
@@ -393,7 +394,7 @@ int main(int argc,char**argv){
   ++hashCases;
  }
  for(unsigned condition=0;condition<11;++condition){
-  auto data=helperPage;racePage=data.data();originalCalls=0;
+  auto data=helperPage;racePage=data.data();originalCalls=0;adapterHashCall=adapterHashHelper=false;
   vaVFEPages=vaL3Pages=vaSafePages=vaPixelPages=mpsPluginPages=slmClassPages=computeLimitPages=simdChoicePages=pow2MaxPages=addcAlignPages=adapterHashPages=0;
   validation=condition==1?0x7:0xf;taint=condition==2?1:0;nxValue=condition==3?1:0;
   writeOK=condition!=4;race=condition==5;addcAlignReady=condition!=6;vaPageHookReady=condition!=9;
@@ -406,6 +407,7 @@ int main(int argc,char**argv){
   const bool patched=condition==0 || condition==9 || condition==10;
   assert(adapterHashPages==(patched?1U:0U) && !computeLimitPages && !addcAlignPages && !pow2MaxPages && !simdChoicePages);
   assert(!slmClassPages && !mpsPluginPages && !vaVFEPages && !vaL3Pages && !vaSafePages && !vaPixelPages);
+  assert(adapterHashHelper==patched && !adapterHashCall);
   if(patched){auto expected=helperPage;memcpy(expected.data()+XeAdapterBackendHash::HelperSite,XeAdapterBackendHash::HelperCorrected,sizeof(XeAdapterBackendHash::HelperCorrected));
    assert(data==expected);assert(!XeAdapterBackendHash::matchesHelper(data.data(),4096,offset,true,false));}
   else if(condition!=5 && condition!=7)assert(data==helperPage);
@@ -510,10 +512,12 @@ int main(int argc,char**argv){
  assert(!MetalSIMDChoice::matches(maxPage.data(),4096,MetalSIMDChoice::FileOffset,true,false) && !MetalSLMClass::matches(maxPage.data(),4096,MetalSLMClass::FileOffset,true,false));
  assert(!MetalMPSPlugin::matches(maxPage.data(),4096,MetalMPSPlugin::FileOffset,true,false) && !XeAdapterComputeLimit::matches(maxPage.data(),4096,XeAdapterComputeLimit::FileOffset,true,false));
  printf("PASS: %u maximum thread count page cases: its own switch, validated executable pages only, mutation race, and independence from the other switches\n",maxCases);
- // The page of the compiler with fixAddcSubb's call. Its switch alone decides.
+ // The page of the compiler with fixAddcSubb's call. Its switch decides, once both pages of the adapter's check are
+ // corrected (11: the comparison not yet, 12: the helper not yet, 13: neither).
  unsigned addcCases=0;
- for(unsigned condition=0;condition<11;++condition){
+ for(unsigned condition=0;condition<14;++condition){
   auto data=addcPage;racePage=data.data();originalCalls=0;
+  adapterHashCall=condition!=11 && condition!=13;adapterHashHelper=condition!=12 && condition!=13;
   vaVFEPages=vaL3Pages=vaSafePages=vaPixelPages=mpsPluginPages=slmClassPages=computeLimitPages=simdChoicePages=pow2MaxPages=addcAlignPages=0;
   validation=condition==1?0x7:0xf;taint=condition==2?1:0;nxValue=condition==3?1:0;
   writeOK=condition!=4;race=condition==5;addcAlignReady=condition!=6;vaPageHookReady=condition!=9;
@@ -531,6 +535,19 @@ int main(int argc,char**argv){
   ++addcCases;
  }
  addcAlignReady=pow2MaxReady=simdChoiceReady=computeLimitReady=slmClassReady=mpsPluginOffReady=vaPageHookReady=vaGen12Enabled=vaSafeEnabled=vaPixelEnabled=true;writeOK=true;race=false;validation=15;taint=nxValue=0;
+ {
+  // In order, as in a compiler service: the compiler's page first stays as shipped, the adapter's two pages are corrected,
+  // then the compiler's page is.
+  adapterHashCall=adapterHashHelper=false;addcAlignPages=adapterHashPages=0;int valid=-1,t=-1,nx=-1;
+  auto compiler=addcPage;racePage=compiler.data();vaValidatePage((void*)1,(void*)2,IGCAddcAlign::FileOffset,compiler.data(),&valid,&t,&nx);
+  assert(compiler==addcPage && !addcAlignPages);
+  auto first=limit;racePage=first.data();vaValidatePage((void*)1,(void*)2,XeAdapterBackendHash::CallOffset,first.data(),&valid,&t,&nx);
+  racePage=compiler.data();vaValidatePage((void*)1,(void*)2,IGCAddcAlign::FileOffset,compiler.data(),&valid,&t,&nx);
+  assert(adapterHashCall && !adapterHashHelper && compiler==addcPage && !addcAlignPages);
+  auto third=helperPage;racePage=third.data();vaValidatePage((void*)1,(void*)2,XeAdapterBackendHash::HelperOffset,third.data(),&valid,&t,&nx);
+  racePage=compiler.data();vaValidatePage((void*)1,(void*)2,IGCAddcAlign::FileOffset,compiler.data(),&valid,&t,&nx);
+  assert(adapterHashCall && adapterHashHelper && addcAlignPages==1 && adapterHashPages==2 && compiler!=addcPage);
+ }
  // Pages of the same images and of other images: no correction takes another's.
  for(const auto *other:{&maxPage,&simd,&slm,&mps,&limit,&page})assert(!IGCAddcAlign::matches(other->data(),4096,IGCAddcAlign::FileOffset,true,false));
  assert(!MetalPow2MaxThreads::matches(addcPage.data(),4096,MetalPow2MaxThreads::FileOffset,true,false) && !MetalSIMDChoice::matches(addcPage.data(),4096,MetalSIMDChoice::FileOffset,true,false));
@@ -542,7 +559,7 @@ int main(int argc,char**argv){
   for(unsigned i=0;i<4096;++i)changed+=corrected[i]!=addcPage[i];
   assert(changed==1 && addcPage[IGCAddcAlign::Site+7]==0x01 && corrected[IGCAddcAlign::Site+7]==0x10);
  }
- printf("PASS: %u compiler carry page cases: its own switch, validated executable pages only, mutation race, independence from the other switches, one byte changed\n",addcCases);
+ printf("PASS: %u compiler carry page cases: its own switch after the adapter's two pages, validated executable pages only, mutation race, independence from the other switches, one byte changed\n",addcCases);
  // The page of the VA driver with the HEVC decoder's resource destructor. Its switch alone decides.
  unsigned teardownCases=0;
  for(unsigned condition=0;condition<11;++condition){

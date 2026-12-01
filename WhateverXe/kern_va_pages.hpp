@@ -22,6 +22,8 @@
 // And the Intel graphics compiler that the adapter loads gives the carry of a 64-bit addition a GRF-aligned destination
 // (kern_igc_addc_page.hpp), with the adapter's check of the compiler's file accepting the corrected file too
 // (kern_xe_adapter_hash_page.hpp), on Tahoe for every GPU this kext drives; -wex-native-addc keeps both as shipped.
+// The compiler is corrected only after both pages of the adapter are: an adapter whose pages are not the known ones
+// still accepts the shipped digest alone, and a corrected compiler would be refused from the second compiler service on.
 // And a new compute context of the Metal driver starts with its pending-barrier flag clear (kern_mtl_barrier_page.hpp),
 // on Tahoe for every GPU this kext drives; -wex-native-barrier-flag keeps the driver's constructor.
 // And the HEVC decoder of the VA driver frees its second-level batch buffer when it is destroyed after decoding in the long
@@ -46,6 +48,7 @@
 static mach_vm_address_t vaOriginalPage;
 static bool vaPageHookReady,vaGen12Enabled,vaSafeEnabled,vaPixelEnabled,mpsPluginOffReady,slmClassReady,computeLimitReady,simdChoiceReady,pow2MaxReady,addcAlignReady,barrierFlagReady,hevcTeardownReady;
 static uint64_t vaVFEPages,vaL3Pages,vaSafePages,vaPixelPages,mpsPluginPages,slmClassPages,computeLimitPages,simdChoicePages,pow2MaxPages,addcAlignPages,adapterHashPages,barrierFlagPages,hevcTeardownPages;
+static bool adapterHashCall,adapterHashHelper; // each page of the adapter's check corrected at least once
 using VAPageValidator=void (*)(vnode_t,memory_object_t,memory_object_offset_t,const void *,int *,int *,int *);
 // Keep local hardware selection separate from servicing-build metadata.
 static bool vaPagesScope(const XELP::Profile &profile,XELP::OS os) {
@@ -112,7 +115,8 @@ static void vaValidatePage(vnode_t node,memory_object_t pager,memory_object_offs
  const bool limitPage=computeLimitReady && accepted && XeAdapterComputeLimit::matches(data,PAGE_SIZE,offset,true,false);
  const bool simdPage=simdChoiceReady && accepted && MetalSIMDChoice::matches(data,PAGE_SIZE,offset,true,false);
  const bool maxPage=pow2MaxReady && accepted && MetalPow2MaxThreads::matches(data,PAGE_SIZE,offset,true,false);
- const bool addcPage=addcAlignReady && accepted && IGCAddcAlign::matches(data,PAGE_SIZE,offset,true,false);
+ const bool addcPage=addcAlignReady && accepted && __atomic_load_n(&adapterHashCall,__ATOMIC_ACQUIRE) &&
+  __atomic_load_n(&adapterHashHelper,__ATOMIC_ACQUIRE) && IGCAddcAlign::matches(data,PAGE_SIZE,offset,true,false);
  const bool hashCallPage=addcAlignReady && accepted && XeAdapterBackendHash::matchesCall(data,PAGE_SIZE,offset,true,false);
  const bool hashHelperPage=addcAlignReady && accepted && XeAdapterBackendHash::matchesHelper(data,PAGE_SIZE,offset,true,false);
  const bool barrierPage=barrierFlagReady && accepted && MetalPendingBarrier::matches(data,PAGE_SIZE,offset,true,false);
@@ -136,9 +140,11 @@ static void vaValidatePage(vnode_t node,memory_object_t pager,memory_object_offs
     XeAdapterBackendHash::matchesCall(data,PAGE_SIZE,offset,true,false)) {
   // The adapter's first page carries two corrections, each under its own switch.
   if(limitPage){XeAdapterComputeLimit::apply(const_cast<void *>(data));__atomic_fetch_add(&computeLimitPages,1ULL,__ATOMIC_RELEASE);}
-  if(hashCallPage){XeAdapterBackendHash::applyCall(const_cast<void *>(data));__atomic_fetch_add(&adapterHashPages,1ULL,__ATOMIC_RELEASE);}
+  if(hashCallPage){XeAdapterBackendHash::applyCall(const_cast<void *>(data));__atomic_fetch_add(&adapterHashPages,1ULL,__ATOMIC_RELEASE);
+   __atomic_store_n(&adapterHashCall,true,__ATOMIC_RELEASE);}
  } else if(hashHelperPage && XeAdapterBackendHash::matchesHelper(data,PAGE_SIZE,offset,true,false)) {
   XeAdapterBackendHash::applyHelper(const_cast<void *>(data));__atomic_fetch_add(&adapterHashPages,1ULL,__ATOMIC_RELEASE);
+  __atomic_store_n(&adapterHashHelper,true,__ATOMIC_RELEASE);
  } else if((simdPage || barrierPage) && MetalSIMDChoice::matches(data,PAGE_SIZE,offset,true,false) &&
     MetalPendingBarrier::matches(data,PAGE_SIZE,offset,true,false)) {
   // The driver's page with ChalExecuteKernel's binary choice and ChalContext's constructor: two corrections, each under
