@@ -58,6 +58,10 @@ int main(int argc, char **argv) {
     pathError=true; assert(!allowed((void*)1,true)); pathError=false;
     target="/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/unlisted";
     assert(!allowed((void*)1,true));
+    target="/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/CS";
+    assert(allowed((void*)1,true) && !allowed((void*)1,false));
+    target="/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/unlisted";
+    assert(!allowed((void*)1,true));
     // The NVIDIA runtime of a hybrid machine: the same signed service, its listed images only, and switchable.
     version=25; imagePath="/arbitrary/updated/Safari/WebKitGPU";
     target="/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib";
@@ -92,11 +96,14 @@ int main(int argc, char **argv) {
     puts("PASS: production access decision, six OS gates, relocation, trust failures, NVIDIA runtime and decoder switches, compiler boundary");
 }
 '''
-def va_dependencies(expanded):
-    bundle = pathlib.Path('Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS')
+def driver_dependencies(expanded):
+    # The VA and the Metal driver with every image they load from their bundles, for each OS of the package.
+    drivers = [pathlib.Path('Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver'),
+               pathlib.Path('Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver')]
     for family in ('BigSur', 'Monterey', 'Ventura', 'Sonoma', 'Sequoia', 'Tahoe'):
         payload = expanded / (family+'.pkg') / 'Payload'
-        pending = [bundle / 'AppleIntelTGLGraphicsVADriver']
+        pending = [driver for driver in drivers if (payload / driver).is_file()]
+        assert pending, family
         visited = set()
         while pending:
             image = pending.pop()
@@ -122,5 +129,5 @@ with tempfile.TemporaryDirectory() as temp:
     cpp=pathlib.Path(temp)/'test.cpp'; exe=pathlib.Path(temp)/'test'
     cpp.write_text(harness)
     subprocess.run(['clang++','-std=c++17','-fsanitize=address,undefined','-I'+str(root/'WhateverXe'),str(cpp),'-o',str(exe)],check=True)
-    paths = list(va_dependencies(pathlib.Path(sys.argv[1]))) if len(sys.argv)>1 else []
+    paths = list(driver_dependencies(pathlib.Path(sys.argv[1]))) if len(sys.argv)>1 else []
     subprocess.run([str(exe),*paths],check=True)
