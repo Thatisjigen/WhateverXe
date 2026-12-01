@@ -7002,33 +7002,96 @@ static bool display13BootPlaneOpen(void *access) {
 }
 // The write-back against the black lines over a moving wallpaper, on by default (-wex-no-scanout-flush turns it off): it
 // writes back from the CPU caches,
-// before the plane update that points a pipe at it, every page of a surface not among the last 32 flipped there. A surface rendered before it is known to be displayable
-// keeps its writes in the LLC, which the display does not snoop. WEXDisplay13AB = {2, db_sync, scanout_flush, global disables
-// dropped, plane bits dropped, scaler bits dropped, ms since boot at the last drop, surfaces written back, their pages, pages skipped
-// (no valid entry or not RAM), last surface, its microseconds, longest microseconds, ms since boot at the last write-back}.
+// before the plane update that points a pipe at it, every page of a surface not among the last 32 written back: an address with the
+// GGTT entries of its first and last pages, since after a sleep WindowServer's framebuffers come back at their addresses on new
+// pages. A surface rendered before it is known to be displayable
+// keeps its writes in the LLC, which the display does not snoop. WEXDisplay13AB = {version, write-back on, surfaces written back,
+// their pages, pages skipped (no valid entry or not RAM), last surface, its microseconds, longest microseconds, ms since boot at
+// the last write-back}.
 static int display13ScanoutFlushOn=1;
+// What a natively displayable surface gets: by default the write-back at its first flip on pages not seen at its address before
+// (a new framebuffer, as at boot, or one WindowServer makes again at the same address when the panel's depth changes at login,
+// lock and unlock), after the first flip's wait; -wex-no-scanout-native turns both off. The GPU draws these pages write-back cached (PAT index
+// 5) and the plane reads memory without snooping: part of a first frame can still sit in the LLC when the plane first scans it,
+// as black bands or white flashes. A write-back from the CPU flushes those lines to memory; after the wait the GPU is done.
+static int display13ScanoutNative=1;
+// The first flip's wait, 30 ms: the first flip to an address on pages not seen there before (a
+// framebuffer made again, or a new one) waits that long before its write-back and before the plane is written. A storage the
+// accelerator flips for the first time waits in its transaction, before the framebuffer holds the double buffer
+// (display13ScanoutFirstWait); a known storage on other pages, which only the plane update can tell, waits there.
+static int display13ScanoutFirstDelayMs=30;
 static uint64_t display13ScanoutFlushRecord[6],display13ScanoutFlushLastMs;
-static uint64_t display13NowMs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000000;}
+// Milliseconds since boot, sleep included, so that the records read with a calendar time now place events before a sleep right.
+static uint64_t display13NowMs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_continuous_time(),&ns);return ns/1000000;}
 static uintptr_t display13FlushPhys,display13ValidPage,display13AtInterrupt;
-static uint32_t display13ScanoutFlushRecent[32];
+struct Display13ScanoutSeen {uint32_t surface;uint64_t first,last;};
+static Display13ScanoutSeen display13ScanoutFlushRecent[32];
 static unsigned display13ScanoutFlushNext;
-static void display13ScanoutFlush(const void *plane) {
-	using Display13FBMemory::field;
-	if(!__atomic_load_n(&display13ScanoutFlushOn,__ATOMIC_RELAXED) || !display13FlushPhys || !display13ValidPage || !plane)return;
+static uint64_t display13ScanoutRemapRecord[2];
+// A surface the accelerator flips for the first time can sit at the address of an earlier one: when the panel's depth changes,
+// at lock and unlock, WindowServer allocates its framebuffers again at the same addresses and draws each one before its first
+// flip, while it is not yet known to be displayable. Each such first flip of a primary plane leaves a token (at most 4 waiting,
+// at most 8 a second, so a client rotating more surfaces than the ring holds cannot turn every flip into a write-back), and the
+// next primary plane update writes its surface back even when the address is among the recent ones.
+static volatile uint32_t display13ScanoutFlushFresh;
+static uint64_t display13ScanoutFreshRecord[2],display13ScanoutFreshSecond;
+static uint32_t display13ScanoutFreshIssued;
+static void display13ScanoutFreshNote() {
+	const auto second=display13NowMs()/1000;
+	if(__atomic_exchange_n(&display13ScanoutFreshSecond,second,__ATOMIC_ACQ_REL)!=second)
+		__atomic_store_n(&display13ScanoutFreshIssued,0U,__ATOMIC_RELEASE);
+	if(__atomic_add_fetch(&display13ScanoutFreshIssued,1U,__ATOMIC_ACQ_REL)>8)return;
+	uint32_t pending=__atomic_load_n(&display13ScanoutFlushFresh,__ATOMIC_ACQUIRE);
+	while(pending<4 && !__atomic_compare_exchange_n(&display13ScanoutFlushFresh,&pending,pending+1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {}
+}
+static bool display13ScanoutFreshTake() {
+	uint32_t pending=__atomic_load_n(&display13ScanoutFlushFresh,__ATOMIC_ACQUIRE);
+	while(pending && !__atomic_compare_exchange_n(&display13ScanoutFlushFresh,&pending,pending-1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {}
+	return pending!=0;
+}
+// The flip transaction the current thread performs, with whether the storage of its plane 0 is natively displayable. Such a
+// surface is drawn with the display MOCS from its first frame, so none of its writes waits in the LLC; writing its pages back
+// after the drawing could only put over the frame what the CPU had cached of those pages before (flashes at login, where every
+// flipped surface is natively displayable). The write-back skips a primary plane update made inside such a transaction.
+// early: 1 once the transaction has taken the first flip's wait (display13ScanoutFirstWait), 2 when the per-second allowance
+// refused that wait to a natively displayable first flip, 3 once the transaction has also written the surface back
+// (display13ScanoutFirstWriteBack) at the GGTT address it hands to the framebuffer (surface), that many pages (written), 0 otherwise.
+struct Display13ScanoutTransaction {uintptr_t thread;bool native;uint8_t early;uint32_t surface,written;};
+static Display13ScanoutTransaction display13ScanoutTransactions[4];
+static uint64_t display13ScanoutNativeSkipped,display13ScanoutNativeWritten,display13ScanoutDelayed,display13ScanoutNativeLimited,
+	display13ScanoutDelayedEarly,display13ScanoutWrittenEarly,display13ScanoutEarlyRedone;
+// At most 8 natively displayable first flips a second get the wait and the write-back, so a client that rotates more surfaces
+// than the ring holds cannot stall every flip.
+static uint64_t display13ScanoutNativeSecond;
+static uint32_t display13ScanoutNativeIssued;
+static bool display13ScanoutNativeTake() {
+	const auto second=display13NowMs()/1000;
+	if(__atomic_exchange_n(&display13ScanoutNativeSecond,second,__ATOMIC_ACQ_REL)!=second)
+		__atomic_store_n(&display13ScanoutNativeIssued,0U,__ATOMIC_RELEASE);
+	if(__atomic_add_fetch(&display13ScanoutNativeIssued,1U,__ATOMIC_ACQ_REL)<=8)return true;
+	++display13ScanoutNativeLimited;return false;
+}
+static Display13ScanoutTransaction display13ScanoutFlip() {
+	const auto thread=reinterpret_cast<uintptr_t>(current_thread());
+	for(const auto &t:display13ScanoutTransactions)if(__atomic_load_n(&t.thread,__ATOMIC_ACQUIRE)==thread)return t;
+	return {};
+}
+// The first flip's wait, taken by the accelerator's transaction for a plane 0 storage new to the scanout ring, before it calls
+// the framebuffer. The framebuffer's flip holds the double buffer (0x44500, AppleIntelPlane::syncPlaneUpdates) around its plane
+// updates, so a wait inside the plane update keeps every register of the pipe from latching and the panel still for as long.
+// The transaction then writes the surface back as well (display13ScanoutFirstWriteBack), or else the plane update does, without
+// waiting again. Same switches and per-second allowance as display13ScanoutFlush.
+static void display13ScanoutFirstWait(Display13ScanoutTransaction &t) {
+	const auto delay=__atomic_load_n(&display13ScanoutFirstDelayMs,__ATOMIC_RELAXED);
+	if(delay<=0 || !__atomic_load_n(&display13ScanoutFlushOn,__ATOMIC_RELAXED) || !display13FlushPhys || !display13ValidPage)return;
 	if(!display13AtInterrupt || reinterpret_cast<int (*)()>(display13AtInterrupt)())return;
-	const auto surface=field<uint32_t>(plane,0x120);
-	if(!surface || surface==UINT32_MAX)return;
-	for(const auto seen:display13ScanoutFlushRecent)if(seen==surface)return;
-	display13ScanoutFlushRecent[display13ScanoutFlushNext++%arrsize(display13ScanoutFlushRecent)]=surface;
-	auto &c=display13FBPower;
-	if(!c.map || c.map->getLength()!=0x1000000)return;
-	const auto base=c.map->getVirtualAddress();
-	if(!base)return;
-	const auto control=field<uint32_t>(plane,0x100),stride=field<uint32_t>(plane,0x118)&0xFFF,size=field<uint32_t>(plane,0x11C);
-	const uint32_t tiling=(control>>10)&7,height=((size>>16)&0x1FFF)+1;
-	const uint32_t unit=!tiling ? 64 : tiling==1 ? 512 : 128,rows=!tiling ? 1 : tiling==1 ? 8 : 32;
-	const uint64_t pages=(uint64_t(stride)*unit*((height+rows-1)/rows*rows)+4095)/4096,first=surface>>12;
-	if(!stride || pages>8192 || first+pages>0x100000)return;
+	if(t.native && !display13ScanoutNativeTake()) {t.early=2;return;}
+	IODelay(static_cast<unsigned>(delay>50 ? 50 : delay)*1000U);
+	++display13ScanoutDelayed;++display13ScanoutDelayedEarly;t.early=1;
+}
+// Writes back from the CPU caches every page the GGTT maps from page first on that is valid managed RAM, and counts it in
+// WEXDisplay13AB's write-back fields. Returns the pages written.
+static uint64_t display13ScanoutWritePages(uintptr_t base,uint32_t surface,uint64_t first,uint64_t pages) {
 	const auto start=mach_absolute_time();
 	uint64_t written=0,skipped=0;
 	for(uint64_t i=0;i<pages;++i) {
@@ -7043,11 +7106,91 @@ static void display13ScanoutFlush(const void *plane) {
 	auto &r=display13ScanoutFlushRecord;
 	++r[0];r[1]+=written;r[2]+=skipped;r[3]=surface;r[4]=ns/1000;if(r[4]>r[5])r[5]=r[4];
 	display13ScanoutFlushLastMs=display13NowMs();
+	return written;
 }
+// The first flip's write-back, taken by the transaction right after its wait and still before it calls the framebuffer, over the
+// GGTT range it hands to the framebuffer for plane 0 (scanoutPlaneRange). The plane update then only records the address and its
+// pages if it points the plane at that address and those pages cover the plane's; otherwise it writes back as before, inside the
+// held double buffer. A natively displayable surface only in the native mode, as in display13ScanoutFlush.
+static void display13ScanoutFirstWriteBack(Display13ScanoutTransaction &t,uint64_t address,uint64_t length) {
+	if(t.early!=1 || (t.native && __atomic_load_n(&display13ScanoutNative,__ATOMIC_RELAXED)!=1))return;
+	const uint64_t pages=(length+4095)/4096,first=address>>12;
+	if(!pages || pages>8192 || (address&4095) || address>UINT32_MAX || first+pages>0x100000)return;
+	auto &c=display13FBPower;
+	if(!c.map || c.map->getLength()!=0x1000000)return;
+	const auto base=c.map->getVirtualAddress();
+	if(!base)return;
+	const auto written=display13ScanoutWritePages(base,static_cast<uint32_t>(address),first,pages);
+	t.surface=static_cast<uint32_t>(address);t.written=static_cast<uint32_t>(written);t.early=3;++display13ScanoutWrittenEarly;
+}
+static void display13ScanoutFlush(const void *plane) {
+	using Display13FBMemory::field;
+	if(!__atomic_load_n(&display13ScanoutFlushOn,__ATOMIC_RELAXED) || !display13FlushPhys || !display13ValidPage || !plane)return;
+	if(!display13AtInterrupt || reinterpret_cast<int (*)()>(display13AtInterrupt)())return;
+	const auto surface=field<uint32_t>(plane,0x120);
+	if(!surface || surface==UINT32_MAX)return;
+	const auto control=field<uint32_t>(plane,0x100),stride=field<uint32_t>(plane,0x118)&0xFFF,size=field<uint32_t>(plane,0x11C);
+	const uint32_t tiling=(control>>10)&7,height=((size>>16)&0x1FFF)+1;
+	const uint32_t unit=!tiling ? 64 : tiling==1 ? 512 : 128,rows=!tiling ? 1 : tiling==1 ? 8 : 32;
+	const uint64_t pages=(uint64_t(stride)*unit*((height+rows-1)/rows*rows)+4095)/4096,first=surface>>12;
+	if(!stride || pages>8192 || first+pages>0x100000)return;
+	const auto transaction=display13ScanoutFlip();const bool native=transaction.native;
+	auto &c=display13FBPower;
+	if(!c.map || c.map->getLength()!=0x1000000)return;
+	const auto base=c.map->getVirtualAddress();
+	if(!base)return;
+	const auto pte=[base](uint64_t page) {
+		const auto entry=reinterpret_cast<volatile uint32_t *>(base+0x800000+page*8);
+		return (uint64_t(entry[1])<<32)|entry[0];
+	};
+	const Display13ScanoutSeen now {surface,pte(first),pte(first+pages-1)};
+	constexpr unsigned none=arrsize(display13ScanoutFlushRecent);
+	unsigned slot=none;bool same=false;
+	for(unsigned i=0;i<none;++i)if(display13ScanoutFlushRecent[i].surface==surface) {
+		slot=i;same=display13ScanoutFlushRecent[i].first==now.first && display13ScanoutFlushRecent[i].last==now.last;break;
+	}
+	// A first flip on pages not seen at the address waits, here only if its transaction has not waited already; a natively
+	// displayable one only within its per-second allowance, taken once.
+	const bool waited=transaction.early==1 || transaction.early==3;
+	const bool nativeFirst=native && !same && (waited || (!transaction.early && display13ScanoutNativeTake()));
+	if(const auto delay=__atomic_load_n(&display13ScanoutFirstDelayMs,__ATOMIC_RELAXED);!same && delay>0 && !transaction.early && (!native || nativeFirst)) {
+		IODelay(static_cast<unsigned>(delay>50 ? 50 : delay)*1000U);++display13ScanoutDelayed;
+	}
+	// A natively displayable flip is written back only in the native mode, at its first flip on new pages; the ring
+	// learns its address and pages either way, and the tokens stay for the flips they are owed to.
+	if(native && (__atomic_load_n(&display13ScanoutNative,__ATOMIC_RELAXED)!=1 || !nativeFirst)) {
+		if(slot==none)display13ScanoutFlushRecent[display13ScanoutFlushNext++%none]=now;
+		else if(!same)display13ScanoutFlushRecent[slot]=now;
+		++display13ScanoutNativeSkipped;return;
+	}
+	const bool fresh=!native && display13ScanoutFreshTake();
+	if(same && !fresh)return;
+	const bool remapped=slot!=none && !same;
+	if(slot==none)slot=display13ScanoutFlushNext++%none;
+	display13ScanoutFlushRecent[slot]=now;
+	// Written back by the transaction already when it handed the plane this address and covered the plane's pages.
+	if(transaction.early!=3 || transaction.surface!=surface || transaction.written<pages) {
+		if(transaction.early==3)++display13ScanoutEarlyRedone;
+		display13ScanoutWritePages(base,surface,first,pages);
+	}
+	if(fresh) {++display13ScanoutFreshRecord[0];display13ScanoutFreshRecord[1]=display13ScanoutFlushLastMs;}
+	if(remapped) {++display13ScanoutRemapRecord[0];display13ScanoutRemapRecord[1]=display13ScanoutFlushLastMs;}
+	if(native)++display13ScanoutNativeWritten;
+}
+// Version 3 appends the write-backs owed to a first flip at a known address, the tokens still pending and the ms since boot at
+// the last such write-back; version 4 then the write-backs of a known address found on other pages and the ms of the last one;
+// version 5 then the updates skipped because the flipped surface is natively displayable; version 6 then the native mode and
+// the natively displayable updates it wrote back; version 7 then the first flip's wait and the updates it delayed;
+// version 8 then the natively displayable first flips left without the wait and the write-back by the per-second allowance;
+// version 9 then the waits and the write-backs taken by the accelerator's transaction, before the framebuffer holds the double
+// buffer, and the write-backs the plane update made again because the transaction's did not cover its surface.
 static bool display13ABSerialize(void *,void *,OSSerialize *serializer) {
 	const auto &f=display13ScanoutFlushRecord;
-	uint64_t r[] {2,uint64_t(display13ScanoutFlushOn),f[0],f[1],f[2],f[3],f[4],f[5],
-		display13ScanoutFlushLastMs};
+	uint64_t r[] {9,uint64_t(display13ScanoutFlushOn),f[0],f[1],f[2],f[3],f[4],f[5],
+		display13ScanoutFlushLastMs,display13ScanoutFreshRecord[0],__atomic_load_n(&display13ScanoutFlushFresh,__ATOMIC_RELAXED),
+		display13ScanoutFreshRecord[1],display13ScanoutRemapRecord[0],display13ScanoutRemapRecord[1],display13ScanoutNativeSkipped,
+		uint64_t(display13ScanoutNative),display13ScanoutNativeWritten,uint64_t(display13ScanoutFirstDelayMs),display13ScanoutDelayed,
+		display13ScanoutNativeLimited,display13ScanoutDelayedEarly,display13ScanoutWrittenEarly,display13ScanoutEarlyRedone};
 	auto out=OSData::withBytes(r,sizeof(r));if(!out)return false;
 	const bool result=out->serialize(serializer);out->release();return result;
 }
@@ -8671,6 +8814,7 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
             display13LGBootBlackOff=checkKernelArgument("-wex-no-lg-boot-black");
             display13CursorBlackOff=checkKernelArgument("-wex-no-cursor-black");
             if(checkKernelArgument("-wex-no-scanout-flush"))display13ScanoutFlushOn=0;
+            if(checkKernelArgument("-wex-no-scanout-native")) {display13ScanoutNative=0;display13ScanoutFirstDelayMs=0;}
         }
         if(black && !display13BootHoldCall)display13BootHoldCall=thread_call_allocate(display13BootHoldLimit,nullptr);
         static bool abRegistered;
@@ -14340,26 +14484,74 @@ static bool gpuResetTraceInstall(KernelPatcher &patcher,size_t index,mach_vm_add
 // backing for a downscaled HiDPI mode (larger than the panel) is not marked
 // displayable but is still flipped to the plane, so the display showed
 // whatever the LLC had not written back yet. Treat a storage resource that
-// has been flipped as displayable.
+// has been flipped as displayable. Its first flip was drawn before that, so the
+// plane update of a primary plane writes it back from the caches first
+// (display13ScanoutFreshNote).
 static void *(*scanoutGetStorage)(void *);
 static void *(*scanoutPlaneResource)(void *,uint32_t,uint32_t);
 static mach_vm_address_t scanoutOrgDisplayable,scanoutOrgTransaction;
 static void *scanoutRing[16];
 static volatile uint32_t scanoutNext;
 static volatile uint64_t scanoutUpgrades,scanoutTransactions;
-static void scanoutRecord(void *resource) {
- if(!resource)return;
- auto storage=scanoutGetStorage(resource);if(!storage)return;
- for(auto entry:scanoutRing)if(__atomic_load_n(&entry,__ATOMIC_RELAXED)==storage)return;
+static bool scanoutKnown(const void *storage) {
+ for(auto entry:scanoutRing)if(__atomic_load_n(&entry,__ATOMIC_RELAXED)==storage)return true;
+ return false;
+}
+// True for a storage flipped for the first time (not in the ring) that is not natively displayable.
+static bool scanoutRecord(void *resource) {
+ if(!resource)return false;
+ auto storage=scanoutGetStorage(resource);if(!storage)return false;
+ for(auto entry:scanoutRing)if(__atomic_load_n(&entry,__ATOMIC_RELAXED)==storage)return false;
  const auto i=__atomic_fetch_add(&scanoutNext,1,__ATOMIC_RELAXED)%arrsize(scanoutRing);
  __atomic_store_n(&scanoutRing[i],storage,__ATOMIC_RELEASE);
+ return !(static_cast<uint8_t *>(storage)[0x1CB]&8);
+}
+// The GGTT range performTransaction hands to the framebuffer for a plane, which configurePlane makes the plane's surface:
+// getGPUVirtualAddress (slot 0x128) of the IOAccelMemoryMap at +0x40 of the resource, or of the rotation map at +0x238 for a
+// pipe turned 90° or 270°, and the map's getLength (slot 0x168). Only for a map with IGAccelMemoryMap's vtable, set at install
+// once performTransaction's own choice and call are the donor's.
+static uintptr_t scanoutMapVtable;
+static bool scanoutPlaneRange(void *pipe,void *resource,uint64_t &address,uint64_t &length) {
+ if(!scanoutMapVtable || !pipe || !resource)return false;
+ const auto p=static_cast<const uint8_t *>(pipe),r=static_cast<const uint8_t *>(resource);
+ uint32_t transform;memcpy(&transform,p+0x1290,sizeof(transform));transform=(transform>>4)&0xF;
+ void *map=nullptr;
+ if((transform==3 || transform==5) && !(p[0x1296]&0x40))memcpy(&map,r+0x238,sizeof(map));
+ if(!map)memcpy(&map,r+0x40,sizeof(map));
+ if(!map)return false;
+ void *const *vtable;memcpy(&vtable,map,sizeof(vtable));
+ if(reinterpret_cast<uintptr_t>(vtable)!=scanoutMapVtable)return false;
+ address=reinterpret_cast<uint64_t (*)(void *)>(reinterpret_cast<uintptr_t>(vtable[0x128/8]))(map);
+ length=reinterpret_cast<uint64_t (*)(void *)>(reinterpret_cast<uintptr_t>(vtable[0x168/8]))(map);
+ return address && length;
 }
 // WindowServer's flips arrive as IOAccelDisplayPipeTransaction2s.
-// validateTransaction reads planes 0 and 1, eye 0.
+// validateTransaction reads planes 0 and 1, eye 0; a first flip of plane 0 leaves a write-back token.
 static uint64_t scanoutPerformTransaction(void *pipe,void *transaction) {
  __atomic_fetch_add(&scanoutTransactions,1,__ATOMIC_RELAXED);
- if(transaction)for(uint32_t plane=0;plane<2;++plane)scanoutRecord(scanoutPlaneResource(transaction,plane,0));
- return FunctionCast(scanoutPerformTransaction,scanoutOrgTransaction)(pipe,transaction);
+ Display13ScanoutTransaction *slot=nullptr;
+ if(transaction) {
+  const auto resource=scanoutPlaneResource(transaction,0,0);
+  const auto storage=resource ? static_cast<uint8_t *>(scanoutGetStorage(resource)) : nullptr;
+  const auto thread=reinterpret_cast<uintptr_t>(current_thread());
+  // A plane 0 storage new to the ring is a framebuffer's first flip: its wait and its write-back come here, before the
+  // framebuffer's flip holds the double buffer.
+  const bool first=storage && !scanoutKnown(storage);
+  for(auto &t:display13ScanoutTransactions) {
+   uintptr_t none=0;
+   if(__atomic_compare_exchange_n(&t.thread,&none,thread,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {t.native=storage && (storage[0x1CB]&8);t.early=0;slot=&t;break;}
+  }
+  for(uint32_t plane=0;plane<2;++plane)
+   if(scanoutRecord(scanoutPlaneResource(transaction,plane,0)) && !plane)display13ScanoutFreshNote();
+  if(slot && first) {
+   display13ScanoutFirstWait(*slot);
+   uint64_t address=0,length=0;
+   if(slot->early==1 && scanoutPlaneRange(pipe,resource,address,length))display13ScanoutFirstWriteBack(*slot,address,length);
+  }
+ }
+ const auto result=FunctionCast(scanoutPerformTransaction,scanoutOrgTransaction)(pipe,transaction);
+ if(slot)__atomic_store_n(&slot->thread,uintptr_t(0),__ATOMIC_RELEASE);
+ return result;
 }
 // Replaces IGAccelResource::isDisplayableIOSurface entirely (storage+0x1CB bit 3);
 // its original starts with a relative call, so the trampoline is never used.
@@ -14397,6 +14589,18 @@ static bool scanoutCoherentInstall(KernelPatcher &patcher,size_t index,mach_vm_a
   // performTransaction's own getPlaneResource(plane,eye) call.
   memcpy(&rel,reinterpret_cast<const uint8_t *>(address+0x8107F),sizeof(rel));
   scanoutPlaneResource=reinterpret_cast<void *(*)(void *,uint32_t,uint32_t)>(address+0x81083+int64_t(rel));
+  // performTransaction's choice of a plane's map and its getGPUVirtualAddress call, and IGAccelMemoryMap's vtable with getLength
+  // in slot 0x168: the first flip's write-back reads the same range (scanoutPlaneRange). Without them the plane update writes back.
+  static const uint8_t mapChoice[] {0x41,0x8B,0x86,0x90,0x12,0,0,0xC1,0xE8,0x04,0x83,0xE0,0x0F,0x83,0xF8,0x03,0x74,0x05,0x83,0xF8,
+   0x05,0x75,0x16,0x41,0xF6,0x86,0x96,0x12,0,0,0x40,0x75,0x0C,0x49,0x8B,0xBF,0x38,0x02,0,0,0x48,0x85,0xFF,0x75,0x04,0x49,0x8B,0x7F,
+   0x40,0x48,0x8B,0x07,0xFF,0x90,0x28,0x01,0,0};
+  if(size>0xCD100 && !memcmp(reinterpret_cast<const void *>(address+0x8112D),mapChoice,sizeof(mapChoice)) &&
+   patcher.solveSymbol<mach_vm_address_t>(index,"__ZTV16IGAccelMemoryMap",address,size)==address+0xCCEF8 &&
+   patcher.solveSymbol<mach_vm_address_t>(index,"__ZNK16IGAccelMemoryMap9getLengthEv",address,size)==address+0x1118A &&
+   *reinterpret_cast<const mach_vm_address_t *>(address+0xCCEF8+0x10+0x168)==address+0x1118A &&
+   *reinterpret_cast<const mach_vm_address_t *>(address+0xCCEF8+0x10+0x128))
+   scanoutMapVtable=address+0xCCEF8+0x10;
+  patcher.clearError();
   KernelPatcher::RouteRequest routes[] {{display,scanoutDisplayable,scanoutOrgDisplayable},
    {transaction,scanoutPerformTransaction,scanoutOrgTransaction}};
   ready=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
@@ -14404,6 +14608,7 @@ static bool scanoutCoherentInstall(KernelPatcher &patcher,size_t index,mach_vm_a
  }
  auto root=IORegistryEntry::getRegistryRoot();
  root->setProperty("WEXScanoutCoherentReady",ready);
+ root->setProperty("WEXScanoutPlaneRangeReady",ready && scanoutMapVtable);
  if(ready)if(auto live=OSSerializer::forTarget(nullptr,scanoutSerialize)) {root->setProperty("WEXScanoutCoherent",live);live->release();}
  return ready;
 }
