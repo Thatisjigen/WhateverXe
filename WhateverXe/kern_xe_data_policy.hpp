@@ -70,8 +70,10 @@ inline Client clientForFile(const char *path, bool executable, bool nvidia = tru
     constexpr const char metal[] = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
     if (strncmp(path, metal, sizeof(metal)-1)) return Client::None;
     path += sizeof(metal)-1;
+    // CS: the counter-set library the Metal driver links from WhateverXe Graphics 0.4.6 on.
     return !strcmp(path, "AppleIntelTGLGraphicsMTLDriver") || !strcmp(path, "descriptor.dylib") ||
-        !strcmp(path, "impostor.dylib") || !strcmp(path, "libigdmd.dylib") ? Client::WebKitGPU : Client::None;
+        !strcmp(path, "impostor.dylib") || !strcmp(path, "libigdmd.dylib") || !strcmp(path, "CS") ?
+        Client::WebKitGPU : Client::None;
 }
 inline bool readOnly(int mode) { return mode == 1; } // FREAD, no create/truncate/write flags.
 inline bool executeOnly(int prot, int flags) {
