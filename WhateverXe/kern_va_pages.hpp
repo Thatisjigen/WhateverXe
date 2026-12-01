@@ -24,6 +24,8 @@
 // (kern_xe_adapter_hash_page.hpp), on Tahoe for every GPU this kext drives; -wex-native-addc keeps both as shipped.
 // The compiler is corrected only after both pages of the adapter are: an adapter whose pages are not the known ones
 // still accepts the shipped digest alone, and a corrected compiler would be refused from the second compiler service on.
+// The adapter of WhateverXe Graphics 0.4.6 gets the same corrections at its own places, each on a page of its own
+// (kern_xe_adapter_page_046.hpp, kern_xe_adapter_hash_page_046.hpp), under the same switches.
 // And a new compute context of the Metal driver starts with its pending-barrier flag clear (kern_mtl_barrier_page.hpp),
 // on Tahoe for every GPU this kext drives; -wex-native-barrier-flag keeps the driver's constructor.
 // And the HEVC decoder of the VA driver frees its second-level batch buffer when it is destroyed after decoding in the long
@@ -45,6 +47,8 @@
 #include "kern_mtl_maxthreads_page.hpp"
 #include "kern_igc_addc_page.hpp"
 #include "kern_xe_adapter_hash_page.hpp"
+#include "kern_xe_adapter_page_046.hpp"
+#include "kern_xe_adapter_hash_page_046.hpp"
 #include "kern_mtl_barrier_page.hpp"
 #include "kern_local_va_teardown.hpp"
 #include "kern_cd_panel_depth_page.hpp"
@@ -127,6 +131,9 @@ static void vaValidatePage(vnode_t node,memory_object_t pager,memory_object_offs
   __atomic_load_n(&adapterHashHelper,__ATOMIC_ACQUIRE) && IGCAddcAlign::matches(data,PAGE_SIZE,offset,true,false);
  const bool hashCallPage=addcAlignReady && accepted && XeAdapterBackendHash::matchesCall(data,PAGE_SIZE,offset,true,false);
  const bool hashHelperPage=addcAlignReady && accepted && XeAdapterBackendHash::matchesHelper(data,PAGE_SIZE,offset,true,false);
+ const bool limitPage046=computeLimitReady && accepted && XeAdapterComputeLimit046::matches(data,PAGE_SIZE,offset,true,false);
+ const bool hashCallPage046=addcAlignReady && accepted && XeAdapterBackendHash046::matchesCall(data,PAGE_SIZE,offset,true,false);
+ const bool hashHelperPage046=addcAlignReady && accepted && XeAdapterBackendHash046::matchesHelper(data,PAGE_SIZE,offset,true,false);
  const bool barrierPage=barrierFlagReady && accepted && MetalPendingBarrier::matches(data,PAGE_SIZE,offset,true,false);
  const bool teardownPage=hevcTeardownReady && accepted && LocalVAHEVCTeardown::matches(data,PAGE_SIZE,offset,true,false);
  const bool panelPage=panelDepthReady && accepted && CoreDisplayPanelDepth::matches(data,PAGE_SIZE,offset,true,false);
@@ -137,8 +144,8 @@ static void vaValidatePage(vnode_t node,memory_object_t pager,memory_object_offs
  const bool vaPage=vaPageHookReady && (safePage || pixelPage>=0 || (accepted && vaGen12Enabled &&
      (LocalVAVFE::matches(data,PAGE_SIZE,offset,true,false) ||
       LocalVAL3::matches(data,PAGE_SIZE,offset,true,false))));
- if(!mpsPage && !slmPage && !limitPage && !hashCallPage && !hashHelperPage && !simdPage && !maxPage && !addcPage && !barrierPage &&
-    !teardownPage && !panelPage && !vaPage)return;
+ if(!mpsPage && !slmPage && !limitPage && !hashCallPage && !hashHelperPage && !limitPage046 && !hashCallPage046 && !hashHelperPage046 &&
+    !simdPage && !maxPage && !addcPage && !barrierPage && !teardownPage && !panelPage && !vaPage)return;
  if(MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)!=KERN_SUCCESS)return;
  // Readers may race: recheck the complete page under the existing write lock.
  if(mpsPage && MetalMPSPlugin::matches(data,PAGE_SIZE,offset,true,false)) {
@@ -153,6 +160,15 @@ static void vaValidatePage(vnode_t node,memory_object_t pager,memory_object_offs
    __atomic_store_n(&adapterHashCall,true,__ATOMIC_RELEASE);}
  } else if(hashHelperPage && XeAdapterBackendHash::matchesHelper(data,PAGE_SIZE,offset,true,false)) {
   XeAdapterBackendHash::applyHelper(const_cast<void *>(data));__atomic_fetch_add(&adapterHashPages,1ULL,__ATOMIC_RELEASE);
+  __atomic_store_n(&adapterHashHelper,true,__ATOMIC_RELEASE);
+ } else if(limitPage046 && XeAdapterComputeLimit046::matches(data,PAGE_SIZE,offset,true,false)) {
+  // The adapter of Graphics 0.4.6: the compute state check, the comparison and the helper on three pages.
+  XeAdapterComputeLimit046::apply(const_cast<void *>(data));__atomic_fetch_add(&computeLimitPages,1ULL,__ATOMIC_RELEASE);
+ } else if(hashCallPage046 && XeAdapterBackendHash046::matchesCall(data,PAGE_SIZE,offset,true,false)) {
+  XeAdapterBackendHash046::applyCall(const_cast<void *>(data));__atomic_fetch_add(&adapterHashPages,1ULL,__ATOMIC_RELEASE);
+  __atomic_store_n(&adapterHashCall,true,__ATOMIC_RELEASE);
+ } else if(hashHelperPage046 && XeAdapterBackendHash046::matchesHelper(data,PAGE_SIZE,offset,true,false)) {
+  XeAdapterBackendHash046::applyHelper(const_cast<void *>(data));__atomic_fetch_add(&adapterHashPages,1ULL,__ATOMIC_RELEASE);
   __atomic_store_n(&adapterHashHelper,true,__ATOMIC_RELEASE);
  } else if((simdPage || barrierPage) && MetalSIMDChoice::matches(data,PAGE_SIZE,offset,true,false) &&
     MetalPendingBarrier::matches(data,PAGE_SIZE,offset,true,false)) {
