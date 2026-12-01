@@ -206,5 +206,6 @@
   "-wex-no-scanout-flush": [],
   "-wex-no-scanout-native": [],
   "-wex-dp-max-hbr2": [],
-  "-wex-no-edp": []
+  "-wex-no-edp": [],
+  "-wex-panel-deep": []
 }
