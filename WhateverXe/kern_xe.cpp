@@ -4399,6 +4399,8 @@ Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
 
 
 
+// The Type-C outputs (DDIs 3-6) wired as DisplayPort, for the SGX answer (hdrTypeCLive), which a sysctl asks without the driver object.
+static uint32_t hdrTypeCWired;
 void XE::adlnBootstrap(IOPCIDevice *pci) {
 	pci->setProperty("N97BringupVersion", 1ULL, 32);
 	pci->setProperty("N97NativeStartAllowed", false);
@@ -4417,6 +4419,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 	// Bootstrap runs before framebuffer start loads its board policy. Native
 	// GOP qualification must already use that physical port, not assume B.
     const auto board=display13BoardWiring(pci);adlnOutputWiring=board;
+    if(displayRequested)__atomic_store_n(&hdrTypeCWired,board.dp&0x78U,__ATOMIC_RELEASE);
     if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt"))) {
         pci->setProperty("N97NativeRoutingUnavailable",true);return;
     }
@@ -6856,19 +6859,23 @@ static void hdrObservePortEDID(uint32_t block,const uint8_t *data) {
     __atomic_store_n(&hdrPortTime,hdrMilliseconds(),__ATOMIC_RELAXED);
     __atomic_add_fetch(&hdrPortReads,1,__ATOMIC_RELAXED);
 }
-// The answer for one read of the sysctl. "SGX" with a connected framebuffer whose EDID declares PQ or HLG; -wex-hdr-sgx always; wexhdrfb=N
-// with framebuffer N connected; as before when the frontend is not observed. CoreDisplay reads the sysctl once per process and WindowServer
-// enables EDR from it at its start, so WindowServer's answer stands for every later reader until another WindowServer reads: a display
-// connected after its start gets HDR from the next one.
-// WEXHDRSGXFirst, the boot's first read, and WEXHDRSGXWindowServer, the read whose answer stands = {1, mode (+0x100 without the frontend's
+// The answer for one read of the sysctl. "SGX" with a connected framebuffer whose EDID declares PQ or HLG, or with a live DisplayPort Alt sink
+// on a Type-C port; -wex-hdr-sgx always; wexhdrfb=N with framebuffer N connected; as before when the frontend is not observed. CoreDisplay reads
+// the sysctl once per process and WindowServer enables EDR from it at its start, so WindowServer's answer stands for every later reader until
+// another WindowServer reads: a display connected after its start gets HDR from the next one. A display already on a Type-C port at boot is
+// late too: WindowServer asks about 15 s after boot, the port's framebuffer is checked a second or two later and its EDID after that, so the
+// sink's own hotplug state answers for it (hdrTypeCLive).
+// WEXHDRSGXFirst, the boot's first read, and WEXHDRSGXWindowServer, the read whose answer stands = {2, mode (+0x100 without the frontend's
 // observation), wexhdrfb, answer, pid, ms since boot, reads so far, per framebuffer: hdrOnline | hdrEDID <<8, per framebuffer the ms of its
-// last connection check, then of its last EDID block, extension blocks read by the ports | their PQ and HLG <<24, ms of the last one, process name}.
+// last connection check, then of its last EDID block, extension blocks read by the ports | their PQ and HLG <<24, ms of the last one, process name,
+// Type-C ports with a live DisplayPort Alt sink (bit 0 the first), the south and the display hotplug status read for them (all ones unread)}.
 static uint64_t hdrSGXServer=~0ULL; // WindowServer's pid <<1 | its answer
 static uint32_t hdrSGXReads;
 static bool hdrSGXFirst;
+static uint32_t hdrTypeCLive(uint32_t &sde,uint32_t &north);
 static bool hdrSGXRead() {
     const bool observed=__atomic_load_n(&hdrObserved,__ATOMIC_RELAXED);
-    uint32_t r[22] {1,hdrSGXMode|(observed ? 0 : 0x100U),hdrSGXFramebuffer};
+    uint32_t r[25] {2,hdrSGXMode|(observed ? 0 : 0x100U),hdrSGXFramebuffer};
     bool any=false;
     for(unsigned i=0;i<arrsize(hdrOnline);++i) {
         const uint32_t online=__atomic_load_n(&hdrOnline[i],__ATOMIC_RELAXED),edid=__atomic_load_n(&hdrEDID[i],__ATOMIC_RELAXED);
@@ -6876,7 +6883,9 @@ static bool hdrSGXRead() {
         r[10+i]=__atomic_load_n(&hdrOnlineTime[i],__ATOMIC_RELAXED);r[13+i]=__atomic_load_n(&hdrEDIDTime[i],__ATOMIC_RELAXED);
         if((online&2) && (hdrSGXMode==HDRSGXFramebuffer ? i==hdrSGXFramebuffer : (edid>>16&(TGLHDREDID::PQ|TGLHDREDID::HLG))!=0))any=true;
     }
-    bool answer=hdrSGXMode==HDRSGXAlways || !observed || any;
+    uint32_t sde=UINT32_MAX,north=UINT32_MAX;
+    const uint32_t typeC=hdrSGXMode==HDRSGXDisplays && observed && !any ? hdrTypeCLive(sde,north) : 0;
+    bool answer=hdrSGXMode==HDRSGXAlways || !observed || any || typeC;
     const int pid=hdrSGXSelfPid ? reinterpret_cast<int (*)()>(hdrSGXSelfPid)() : -1;
     char name[17] {};
     if(hdrSGXSelfName)reinterpret_cast<void (*)(char *,int)>(hdrSGXSelfName)(name,sizeof(name));
@@ -6891,10 +6900,29 @@ static bool hdrSGXRead() {
         r[16]=(__atomic_load_n(&hdrPortReads,__ATOMIC_RELAXED)&0xFFFFFFU)|__atomic_load_n(&hdrPortTransfers,__ATOMIC_RELAXED)<<24;
         r[17]=__atomic_load_n(&hdrPortTime,__ATOMIC_RELAXED);
         memcpy(&r[18],name,16);
+        r[22]=typeC;r[23]=sde;r[24]=north;
         if(first)IORegistryEntry::getRegistryRoot()->setProperty("WEXHDRSGXFirst",r,sizeof(r));
         if(server)IORegistryEntry::getRegistryRoot()->setProperty("WEXHDRSGXWindowServer",r,sizeof(r));
     }
     return answer;
+}
+// The Type-C ports with a live DisplayPort Alt sink, from their hotplug state (Display13TC::Port::altHPD): the south status (0xC4000) and
+// the display's own (0x44470), read through the framebuffer's mapping, for outputs wired as DisplayPort only. A sysctl never waits for the
+// display lock: a busy lock answers none, as does a display without its mapping.
+static uint32_t hdrTypeCLive(uint32_t &sde,uint32_t &north) {
+    const auto wired=__atomic_load_n(&hdrTypeCWired,__ATOMIC_ACQUIRE);auto &c=display13FBPower;
+    if(!wired || !c.lock || !c.map || !IOLockTryLock(c.lock))return 0;
+    uint32_t live=0;
+    const auto base=c.map->getLength()==0x1000000 ? c.map->getVirtualAddress() : 0;
+    if(base) {
+        sde=*reinterpret_cast<volatile uint32_t *>(base+0xC4000);north=*reinterpret_cast<volatile uint32_t *>(base+0x44470);
+        for(unsigned ddi=3;ddi<7;++ddi) {
+            Display13TC::Port p;
+            if((wired&(1U<<ddi)) && Display13TC::Port::resolve(ddi,p) && p.altHPD(sde,north))live|=1U<<(ddi-3);
+        }
+    }
+    IOLockUnlock(c.lock);
+    return live;
 }
 
 // The power restore of a wake, once the sleep's power override has armed it: the USB-C wake hold counts its 4 s from it.
