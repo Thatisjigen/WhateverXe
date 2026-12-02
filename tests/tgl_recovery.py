@@ -31,7 +31,9 @@ mutations = {
 }
 with tempfile.TemporaryDirectory(prefix='xe-tgl-recovery-') as directory:
     out = Path(directory)
-    (out/'recovery_entry.hpp').write_text(entry)
+    (out/'recovery_entry.hpp').write_text(
+        # The snapshot of the stamps it leaves behind is stamp_close.py's contract.
+        'static void stampCloseSnapshot(void *) {}\n'+entry)
     for name in ('production', *mutations):
         text = header
         if name in mutations:
