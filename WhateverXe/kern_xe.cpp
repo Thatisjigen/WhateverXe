@@ -124,6 +124,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_submit_history.hpp"
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
+#include "kern_tgl_stamp_close.hpp"
 #include "kern_tgl_push_wait.hpp"
 #include <kern/sched_prim.h>
 #include "kern_tgl_reset_poll.hpp"
@@ -510,6 +511,84 @@ void tglRecoverySkip(void *channel) {
 	tglResetLastIndex=index;tglResetLastTime=ns;tglResetSkip[3]=index;
 }
 }
+// finishAllStamps routed, for stamp close.
+static bool tglFinishAllStampsRouted;
+// Stamp close (kern_tgl_stamp_close.hpp). On by default; -wex-no-stamp-close starts it off and the sysctl
+// debug.wex_stamp_close switches it at run time. WEXStampClose = {1, on, finishAllStamps routed, recoveries kept,
+// finishAllStamps calls, calls that closed stamps, stamps closed, calls on another event machine, last mask closed low,
+// high, last reason}.
+static IOSimpleLock *stampCloseLock;
+static int stampCloseOn=1;
+SYSCTL_INT(_debug,OID_AUTO,wex_stamp_close,CTLFLAG_RW|CTLFLAG_LOCKED,&stampCloseOn,0,"");
+static void *stampCloseMachine;
+static uint64_t stampCloseBehind,stampCloseTime;
+static uint32_t stampCloseLive[64],stampCloseRecord[8];
+// At the end of a recovery: the event machine the recovery signals (owner +0x380, as TGLRecovery::resetAndResume).
+static void stampCloseSnapshot(void *channel) {
+	if(!stampCloseLock)return;
+	void *owner=TGLRecovery::field<void *>(channel,0x18);
+	void *machine=tglKernelPointer(owner) ? TGLRecovery::field<void *>(owner,0x380) : nullptr;
+	if(!tglKernelPointer(machine))return;
+	const auto count=TGLRecovery::field<int32_t>(machine,0x30);
+	const uint32_t limit=count<=0 ? 0 : count<64 ? static_cast<uint32_t>(count) : 64;
+	const auto table=TGLRecovery::field<volatile uint32_t **>(machine,0x28);
+	uint64_t now;clock_get_uptime(&now);
+	IOSimpleLockLock(stampCloseLock);
+	stampCloseMachine=machine;stampCloseTime=now;stampCloseBehind=0;
+	for(uint32_t i=0;table && i<limit;++i) {
+		if(!table[i])continue;
+		const uint32_t live=*table[i],handedOut=TGLRecovery::field<uint32_t>(machine,0xFC+24*i);
+		stampCloseLive[i]=live;
+		if(static_cast<int32_t>(handedOut-live)>0)stampCloseBehind|=1ULL<<i;
+	}
+	++stampCloseRecord[0];
+	IOSimpleLockUnlock(stampCloseLock);
+}
+// Before finishAllStamps: the stamps still frozen since the last recovery. Returns how many it closed. Calls are
+// counted while it is off too, so a sleep with it off shows that finishAllStamps ran.
+static uint32_t stampCloseFrozen(void *machine,uint32_t reason) {
+	if(!stampCloseLock)return 0;
+	const bool on=__atomic_load_n(&stampCloseOn,__ATOMIC_ACQUIRE)!=0;
+	uint64_t now,ns=0;clock_get_uptime(&now);
+	uint64_t closed=0;uint32_t n=0;
+	IOSimpleLockLock(stampCloseLock);
+	++stampCloseRecord[1];stampCloseRecord[7]=reason;
+	if(!on) {}
+	else if(machine!=stampCloseMachine) {if(stampCloseMachine)++stampCloseRecord[4];}
+	else if(stampCloseBehind) {
+		absolutetime_to_nanoseconds(now-stampCloseTime,&ns);
+		const auto count=TGLRecovery::field<int32_t>(machine,0x30);
+		const uint32_t limit=count<=0 ? 0 : count<64 ? static_cast<uint32_t>(count) : 64;
+		const auto table=TGLRecovery::field<volatile uint32_t **>(machine,0x28);
+		for(uint32_t i=0;ns>=StampClose::QuietNs && table && i<limit;++i) {
+			if(!(stampCloseBehind&(1ULL<<i)) || !table[i])continue;
+			if(!StampClose::frozen(true,stampCloseLive[i],*table[i],TGLRecovery::field<uint32_t>(machine,0xFC+24*i)))continue;
+			if(TGLRecovery::completeStamp(machine,i).forced) {closed|=1ULL<<i;++n;}
+		}
+		stampCloseBehind&=~closed;
+	}
+	if(n) {++stampCloseRecord[2];stampCloseRecord[3]+=n;stampCloseRecord[5]=static_cast<uint32_t>(closed);stampCloseRecord[6]=static_cast<uint32_t>(closed>>32);}
+	IOSimpleLockUnlock(stampCloseLock);
+	return n;
+}
+static bool stampCloseSerialize(void *,void *,OSSerialize *serializer) {
+	uint32_t r[3+arrsize(stampCloseRecord)] {1,static_cast<uint32_t>(__atomic_load_n(&stampCloseOn,__ATOMIC_ACQUIRE)!=0),
+		__atomic_load_n(&tglFinishAllStampsRouted,__ATOMIC_ACQUIRE)};
+	if(stampCloseLock) {
+		IOSimpleLockLock(stampCloseLock);memcpy(r+3,stampCloseRecord,sizeof(stampCloseRecord));IOSimpleLockUnlock(stampCloseLock);
+	}
+	auto out=OSData::withBytes(r,sizeof(r));if(!out)return false;
+	const bool result=out->serialize(serializer);out->release();return result;
+}
+// IGAccelEventMachine::finishAllStamps(reason) waits for every stamp IOAccel has handed out, restarting the channel
+// after each wait that times out; IOAccel calls it from systemWillSleep, display_mode_will_change and
+// framebuffer_will_power_off. The stamps a recovery left frozen are closed first.
+static mach_vm_address_t orgTGLFinishAllStamps {};
+static uint32_t wrapTGLFinishAllStamps(void *machine,uint32_t reason) {
+	stampCloseFrozen(machine,reason);
+	const auto result=reinterpret_cast<uint32_t (*)(void *,uint32_t)>(orgTGLFinishAllStamps)(machine,reason);
+	return result;
+}
 void XE::wrapTGLRecovery(void *channel) {
 	const auto n=__atomic_fetch_add(&tglRecoveryCalls,1,__ATOMIC_RELAXED);
 	uint64_t before {};clock_get_uptime(&before);
@@ -522,6 +601,7 @@ void XE::wrapTGLRecovery(void *channel) {
 	__atomic_store_n(&gpuResetInRecovery,false,__ATOMIC_RELEASE);
 	gpuResetTrace(2,channel,n,result.resetOK|(uint64_t(result.failuresAfter)<<8));
 	gpuResetDumpAfter(channel);
+	stampCloseSnapshot(channel);
 	uint64_t after {};clock_get_uptime(&after);
 	if (n<arrsize(tglRecoveryRecords)) {
 		auto q=tglRecoveryRecords[n];q[0]=123;q[1]=n+1;q[2]=before;q[3]=after;
@@ -12414,7 +12494,8 @@ void XE::stopDisplay13Engine(void *power,bool systemSuspend) {
 			if(ensureGate() && adlnBeginClockGuard(guard)) {
 				Display13FBDBUFIO io {c.map};status=Display13DBUF::stop(io,c.dbuf);
 				if(status==Display13DBUF::Status::Complete) {
-					Display13FBClockIO clockIO {c.map};clock=Display13Clock::stop(clockIO,{true,false,0},display13ClockVariant());
+					Display13FBClockIO clockIO {c.map};
+					clock=Display13Clock::stop(clockIO,{true,false,0},display13ClockVariant());
 					if(clock.status!=Display13Clock::ChangeStatus::Complete) {status=Display13DBUF::Status::Power;adlnFault(c.clockFaulted,__LINE__);}
 					else {
 						if(clock.before.nativeHz())c.resumeClockHz=clock.before.nativeHz();
@@ -12434,8 +12515,9 @@ void XE::stopDisplay13Engine(void *power,bool systemSuspend) {
 							irqRelease[9]=static_cast<uint32_t>(proof);releaseReady=proof==Display13FBIRQ::Status::Complete;
 							IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
 						} else if(lastOwnedPW1)releaseReady=Display13FBIRQ::quiescent(irqIO,display13FBIRQ.state,1,0);
-						if(releaseReady)
+						if(releaseReady) {
 							released=Display13Power::release(powerIO,c.bridge.state,c.engine);
+						}
 						if(scope.held) {
 							auto &irq=display13FBIRQ;const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
 							irqRelease[11]=scope.parked;
@@ -12562,8 +12644,10 @@ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
 		finishDisplay13TCShutdown(c.controller);
 	// override(true) is only reached by the donor's simulator backend; our
 	// physical object has simulator=0. Do not force unrelated DDI/AUX domains.
-	if(!enable)stopDisplay13Engine(power,true);
-	if(!enable)releaseDisplay13TCForSleep();
+	if(!enable) {
+		stopDisplay13Engine(power,true);
+		releaseDisplay13TCForSleep();
+	}
 	if(!enable) {
 		// tcreplay and red count from the next wake that lights a pipe. The times are worked out here: the replay runs with interrupts off.
 		clock_interval_to_absolutetime_interval(4,kSecondScale,&display13ReplayDelay);
@@ -12617,7 +12701,10 @@ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
 				IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
 			}
 			suspendIRQ[17]=quiet;suspendIRQ[18]=c.bridge.auxBusy();
-			if(quiet) {Display13FBPowerIO io {c.map};result=c.bridge.suspend(io);}
+			if(quiet) {
+				Display13FBPowerIO io {c.map};
+				result=c.bridge.suspend(io);
+			}
 			if(quiet || scope.held) {
 				const auto done=IOSimpleLockLockDisableInterrupt(irq.lock);
 				suspendIRQ[19]=scope.parked;
@@ -14571,6 +14658,27 @@ static bool gpuResetTraceInstall(KernelPatcher &patcher,size_t index,mach_vm_add
  }
  if(restore)if(auto live=OSSerializer::forTarget(nullptr,gpuResetDumpSerialize)) {
   root->setProperty("WEXGPUResetDump",live);live->release();
+ }
+ // finishAllStamps, for stamp close: exact donor entry. Switched off it only passes through, so the sysctl can still turn
+ // stamp close on.
+ {
+  static const uint8_t finishHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x41,0x89,0xF4,0x48,0x89,0xFB};
+  const char *finish="__ZN19IGAccelEventMachine15finishAllStampsEj";
+  bool routed=patcher.solveSymbol<mach_vm_address_t>(index,finish,address,size)==address+0x15DB0 &&
+   !memcmp(reinterpret_cast<void *>(address+0x15DB0),finishHead,sizeof(finishHead));
+  patcher.clearError();
+  if(routed) {
+   KernelPatcher::RouteRequest route {finish,wrapTGLFinishAllStamps,orgTGLFinishAllStamps};
+   routed=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
+  }
+  __atomic_store_n(&tglFinishAllStampsRouted,routed,__ATOMIC_RELEASE);
+ }
+ // Stamp close (kern_tgl_stamp_close.hpp).
+ if(checkKernelArgument("-wex-no-stamp-close"))stampCloseOn=0;
+ if(!stampCloseLock)stampCloseLock=IOSimpleLockAlloc();
+ if(stampCloseLock) {
+  sysctl_register_oid(&sysctl__debug_wex_stamp_close);
+  if(auto live=OSSerializer::forTarget(nullptr,stampCloseSerialize)) {root->setProperty("WEXStampClose",live);live->release();}
  }
  return ready;
 }
