@@ -580,6 +580,21 @@ static bool stampCloseSerialize(void *,void *,OSSerialize *serializer) {
 	auto out=OSData::withBytes(r,sizeof(r));if(!out)return false;
 	const bool result=out->serialize(serializer);out->release();return result;
 }
+
+// Barrier before the native execlist submit (XE::wrapTGLHostSubmit). On by default; -wex-no-submit-fence starts it off
+// and the sysctl debug.wex_submit_fence switches it at run time. WEXSubmitFence = {1, on, submit routed, submits with the
+// barrier, submits without}.
+static int tglSubmitFenceOn=1;
+SYSCTL_INT(_debug,OID_AUTO,wex_submit_fence,CTLFLAG_RW|CTLFLAG_LOCKED,&tglSubmitFenceOn,0,"");
+static uint32_t tglSubmitFenceRouted;
+static uint64_t tglSubmitFenceCount[2];
+static bool tglSubmitFenceSerialize(void *,void *,OSSerialize *serializer) {
+	const uint64_t r[] {1,static_cast<uint64_t>(__atomic_load_n(&tglSubmitFenceOn,__ATOMIC_ACQUIRE)!=0),
+		__atomic_load_n(&tglSubmitFenceRouted,__ATOMIC_ACQUIRE),__atomic_load_n(&tglSubmitFenceCount[0],__ATOMIC_RELAXED),
+		__atomic_load_n(&tglSubmitFenceCount[1],__ATOMIC_RELAXED)};
+	auto out=OSData::withBytes(r,sizeof(r));if(!out)return false;
+	const bool result=out->serialize(serializer);out->release();return result;
+}
 // IGAccelEventMachine::finishAllStamps(reason) waits for every stamp IOAccel has handed out, restarting the channel
 // after each wait that times out; IOAccel calls it from systemWillSleep, display_mode_will_change and
 // framebuffer_will_power_off. The stamps a recovery left frozen are closed first.
@@ -15757,6 +15772,18 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				auto loadSite=reinterpret_cast<uint8_t *>(address+0x3AA02);
 				hostOK=hostOK && size>0x3AA47 && !memcmp(loadSite,loadBlock,sizeof(loadBlock));
 				if (hostOK) hostOK=patcher.routeMultiple(index,host,arrsize(host),address,size);
+				if (hostOK) {
+					// Barrier in the submit wrapper just routed; the sysctl and the record are registered once.
+					static bool fenceRegistered;
+					if(checkKernelArgument("-wex-no-submit-fence"))tglSubmitFenceOn=0;
+					__atomic_store_n(&tglSubmitFenceRouted,1U,__ATOMIC_RELEASE);
+					if(!fenceRegistered) {
+						fenceRegistered=true;sysctl_register_oid(&sysctl__debug_wex_submit_fence);
+						if(auto live=OSSerializer::forTarget(nullptr,tglSubmitFenceSerialize)) {
+							IORegistryEntry::getRegistryRoot()->setProperty("WEXSubmitFence",live);live->release();
+						}
+					}
+				}
                 // Qualify the complete parent bank owner, its native bank0
                 // readers and service consumer before installing retry ownership.
                 if(hostOK) {
@@ -20998,6 +21025,12 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
    reinterpret_cast<uint64_t>(streamer),tglCSBEngines[0].resets,read,force);
  } else if(tglSameTailEnabled && streamer==tglCSBEngines[0].streamer)tglSameTailState.previous={};
  if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,0);
+ // The native evalWorkQueues stored the chosen work items' tails in their context images (updateRingTail, LRC+0x101C)
+ // before this call, and the native submitExecList writes the execlist submit queue with no barrier. Order those stores
+ // first, as Linux does with a wmb() before the submit port writes (execlists_update_context).
+ if(__atomic_load_n(&tglSubmitFenceOn,__ATOMIC_RELAXED)) {
+  asm volatile("mfence":::"memory");__atomic_fetch_add(&tglSubmitFenceCount[0],1ULL,__ATOMIC_RELAXED);
+ } else __atomic_fetch_add(&tglSubmitFenceCount[1],1ULL,__ATOMIC_RELAXED);
  FunctionCast(wrapTGLHostSubmit,callbackXE->orgTGLHostSubmit)(streamer,flags);
  if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,1);
  adlnQueueTraceSubmitFinish(queueTraceMask,renderWakeOwner);
