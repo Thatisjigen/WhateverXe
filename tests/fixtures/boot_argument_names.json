@@ -170,6 +170,7 @@
   "-wex-hdr-sgx": [],
   "wexhdrfb": [],
   "-wex-no-stamp-close": [],
+  "-wex-no-submit-fence": [],
   "-wex-no-scanout-coherent": [
     "-wex-scanout-coherent"
   ],

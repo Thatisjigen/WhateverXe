@@ -212,6 +212,10 @@ class Replay:
             '_IOLog': None,
             '_current_thread': C.c_void_p,
             '__ZN12OSSerializer9forTargetEPvPFbS0_S0_P11OSSerializeES0_': C.c_void_p,
+            '_IOSimpleLockAlloc': C.c_void_p,
+            '_IOSimpleLockLock': None,
+            '_IOSimpleLockUnlock': None,
+            '_sysctl_register_oid': None,
         }.items():
             bindings[name] = self.callback(result, (), lambda: 0)
         ticks = C.POINTER(C.c_uint64)
