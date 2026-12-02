@@ -34,6 +34,21 @@ for name in ['hdrObserveOnline(','hdrObserveEDID(','hdrObservePortEDID(']:
     assert s.count(name)==2,name
 # Only the sysctl's wrapper asks, and the flag is no longer added unconditionally.
 assert s.count('hdrSGXRead()')==2 and 'features|(1ULL<<2)' not in s
+# The Type-C read: only in the default mode, observed, with no HDR EDID yet; never waits for the display lock; DisplayPort outputs only.
+read=fn('static bool hdrSGXRead() {')
+assert 'const uint32_t typeC=hdrSGXMode==HDRSGXDisplays && observed && !any ? hdrTypeCLive(sde,north) : 0;' in read
+assert 'bool answer=hdrSGXMode==HDRSGXAlways || !observed || any || typeC;' in read and 'r[22]=typeC;r[23]=sde;r[24]=north;' in read
+live=fn('static uint32_t hdrTypeCLive(uint32_t &sde,uint32_t &north) {')
+for need in ['if(!wired || !c.lock || !c.map || !IOLockTryLock(c.lock))return 0;','c.map->getLength()==0x1000000',
+             'sde=*reinterpret_cast<volatile uint32_t *>(base+0xC4000);north=*reinterpret_cast<volatile uint32_t *>(base+0x44470);',
+             '(wired&(1U<<ddi)) && Display13TC::Port::resolve(ddi,p) && p.altHPD(sde,north)','IOLockUnlock(c.lock);']:
+    assert need in live,need
+assert s.count('hdrTypeCLive(')==3
+# The wiring comes from the bootstrap, for the display path only, Type-C DDIs only.
+boot=fn('void XE::adlnBootstrap(')
+assert re.search(r'const auto board=display13BoardWiring\(pci\);adlnOutputWiring=board;\s*'
+                 r'if\(displayRequested\)__atomic_store_n\(&hdrTypeCWired,board\.dp&0x78U,__ATOMIC_RELEASE\);',boot)
+assert s.count('hdrTypeCWired')==3  # declared, set at bootstrap, read for the answer
 print('PASS source: boot-args under -wex-no-hdr-sgx, observations after the frontend calls, one reader of the answer')
 
 state=s[s.index("// \"SGX\" in the sysctl's text (wrapHDRLeaf7Names)"):s.index('static bool hdrSGXRead() {')]
@@ -58,7 +73,7 @@ static uint64_t mach_absolute_time() {return now;}
 static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns) {*ns=t;}
 static std::map<std::string,std::vector<uint32_t>> published;
 struct Root {void setProperty(const char *key,const void *p,size_t n) {
- assert(n==88);published[key].assign(static_cast<const uint32_t *>(p),static_cast<const uint32_t *>(p)+n/4);}} root;
+ assert(n==100);published[key].assign(static_cast<const uint32_t *>(p),static_cast<const uint32_t *>(p)+n/4);}} root;
 struct IORegistryEntry {static Root *getRegistryRoot() {return &root;}};
 '''+state+fn('static bool hdrSGXRead() {')+r'''
 struct XE {
@@ -67,6 +82,9 @@ struct XE {
 } xe,*callbackXE=&xe;
 #define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
 '''+fn('char *XE::wrapHDRLeaf7Names(')+r'''
+// The hardware read of the Type-C hotplug state, modeled: what the sink's status says, and whether it was asked at all.
+static uint32_t modelTypeC,typeCCalls;
+static uint32_t hdrTypeCLive(uint32_t &sde,uint32_t &north) {++typeCCalls;sde=0x5DE;north=0x10000;return modelTypeC;}
 static uint64_t seenFeatures;
 static char *names(uint64_t features,char *buffer,uint32_t) {seenFeatures=features;return buffer;}
 static int currentPid;static const char *currentName="";
@@ -78,7 +96,7 @@ static void reset(bool observed,uint32_t mode=HDRSGXDisplays,uint32_t framebuffe
  memset(hdrOnline,0,sizeof(hdrOnline));memset(hdrEDID,0,sizeof(hdrEDID));memset(hdrEDIDIdentity,0,sizeof(hdrEDIDIdentity));
  memset(hdrOnlineTime,0,sizeof(hdrOnlineTime));memset(hdrEDIDTime,0,sizeof(hdrEDIDTime));
  hdrPortReads=hdrPortTransfers=hdrPortTime=0;hdrObserved=observed;hdrSGXMode=mode;hdrSGXFramebuffer=framebuffer;
- hdrSGXServer=~0ULL;hdrSGXReads=0;hdrSGXFirst=false;published.clear();
+ hdrSGXServer=~0ULL;hdrSGXReads=0;hdrSGXFirst=false;published.clear();modelTypeC=typeCCalls=0;
 }
 static void checksum(uint8_t *b) {b[127]=0;unsigned s=0;for(unsigned i=0;i<127;++i)s+=b[i];b[127]=static_cast<uint8_t>(-s);}
 static void base(uint8_t *b,uint8_t product,uint8_t extensions) {
@@ -118,7 +136,7 @@ int main() {
  reset(true);now=1000000000;panel();now=3000000000;
  assert(!sgx(100,"WindowServer") && !sgx(101,"Safari"));
  {const auto &w=record("WEXHDRSGXWindowServer");
-  assert(w==record("WEXHDRSGXFirst") && w[0]==1 && w[1]==HDRSGXDisplays && w[2]==~0U && w[3]==0 && w[4]==100 && w[5]==3000 && w[6]==1);
+  assert(w==record("WEXHDRSGXFirst") && w[0]==2 && w[1]==HDRSGXDisplays && w[2]==~0U && w[3]==0 && w[4]==100 && w[5]==3000 && w[6]==1);
   assert(w[7]==3 && w[8]==0 && w[9]==0 && w[10]==1000 && w[13]==1000 && process(w)=="WindowServer");}
 
  // An HDR display connected when WindowServer starts: the flag, kept for every later reader.
@@ -156,6 +174,20 @@ int main() {
  hdrObserveOnline(3,true);hdrObserveEDID(3,2,c);hdrObserveEDID(0,2,nullptr);
  assert(adlnFrontendIndex(&fbs[3])==~0U && !sgx(411,"b") && hdrOnline[0]==0 && hdrEDID[0]==0);
 
+ // A DisplayPort sink live on a Type-C port before its framebuffer is checked: the flag, by default, with what was read in the record.
+ reset(true);panel();modelTypeC=1;assert(sgx(450,"WindowServer") && typeCCalls==1);
+ {const auto &w=record("WEXHDRSGXWindowServer");assert(w[3]==1 && w[22]==1 && w[23]==0x5DE && w[24]==0x10000);}
+ assert(sgx(451,"Safari"));modelTypeC=0;assert(sgx(452,"Safari")); // WindowServer's answer stands
+ // No live sink: no flag, the status read recorded all the same.
+ reset(true);panel();assert(!sgx(453,"WindowServer") && typeCCalls==1 && record("WEXHDRSGXWindowServer")[22]==0);
+ // An HDR EDID already decides: the ports are not read, and the record says so.
+ reset(true);panel();connect(1,true);display(1,0x71,0x05);modelTypeC=1;assert(sgx(454,"WindowServer") && typeCCalls==0);
+ {const auto &w=record("WEXHDRSGXWindowServer");assert(w[22]==0 && w[23]==~0U && w[24]==~0U);}
+ // Not in the other modes, nor without the frontend's observation.
+ reset(true,HDRSGXFramebuffer,1);panel();modelTypeC=1;assert(!sgx(455,"WindowServer") && typeCCalls==0);
+ reset(true,HDRSGXAlways);modelTypeC=1;assert(sgx(456,"WindowServer") && typeCCalls==0);
+ reset(false);panel();modelTypeC=1;assert(sgx(457,"WindowServer") && typeCCalls==0);
+
  // -wex-hdr-sgx: always. wexhdrfb=N: whenever framebuffer N is connected, whatever its EDID.
  reset(true,HDRSGXAlways);assert(sgx(500,"WindowServer") && record("WEXHDRSGXWindowServer")[1]==HDRSGXAlways);
  reset(true,HDRSGXFramebuffer,1);panel();connect(2,true);display(2,0x71,0x05);assert(!sgx(510,"a"));
@@ -172,7 +204,7 @@ int main() {
  reset(true);hdrSGXSelfPid=hdrSGXSelfName=0;panel();assert(!sgx(700,"WindowServer"));
  connect(1,true);display(1,0x71,0x05);assert(sgx(701,"WindowServer"));
  assert(hdrSGXServer==~0ULL && record("WEXHDRSGXFirst")[4]==~0U && process(record("WEXHDRSGXFirst")).empty());
- puts("PASS model: CTA declarations of connected framebuffers, latch on WindowServer, -wex-hdr-sgx, wexhdrfb, records");
+ puts("PASS model: CTA declarations of connected framebuffers, a live Type-C DisplayPort sink by default, latch on WindowServer, -wex-hdr-sgx, wexhdrfb, records");
 }
 '''
 with tempfile.TemporaryDirectory() as d:
