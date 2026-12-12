@@ -451,6 +451,8 @@ private:
 	static uint32_t wrapAlderLakeNPortState(OSObject *port);
     mach_vm_address_t orgDisplay13GMBus {},orgDisplay13GMBusRead {},orgDisplay13GMBusWrite {},adlnGMBusFunction {};
     mach_vm_address_t orgDisplay13FBEnable {},orgAlderLakeNConnectionAttr {},orgAlderLakeNPortDDC {},orgDisplay13FBDDC {};
+    mach_vm_address_t orgDisplay13ConnectionProbe {},display13InvokeInterruptHandler {};
+    bool display13ClamshellHookReady {};
     static uint32_t wrapDisplay13FBEnable(IOService *fb);
     mach_vm_address_t orgDisplay13LidProbe {};
     void *display13OpeningThread {};
@@ -459,6 +461,7 @@ private:
     bool processDisplay13PanelPaths(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     static bool display13CanReusePipeA();
     static uint32_t display13HasSinglePath();
+    static uint32_t wrapDisplay13ConnectionProbe(IOService *fb);
     bool processFramebufferAGDC(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     bool processDisplay13TrialAGDC(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     static uint32_t wrapDisplay13TrialCommit(void *,void *,void *);

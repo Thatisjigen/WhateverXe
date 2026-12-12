@@ -6274,6 +6274,29 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
         const bool ready=processDisplay13PanelPaths(patcher,index,address,size);
         IORegistryEntry::getRegistryRoot()->setProperty("WEXLidProbeReady",ready);
     }
+    if(display13FBOutputHooksReady) {
+        const char *probeSym="__ZN21AppleIntelFramebuffer15connectionProbeEv";
+        const char *irqSym="__ZN31AppleIntelFramebufferController22invokeInterruptHandlerEPNS_16InterruptServiceE";
+        const uint8_t probeEntry[] {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x48,0x83,0xEC,0x10};
+        const uint8_t probeCache[] {0x48,0x8B,0xBB,0xD0,0x01,0x00,0x00,0x0F,0xB6,0x8F,0x54,0x0E,0x00,0x00,0x48,0x8B};
+        const uint8_t irqEntry[] {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x49,0x89,0xF6};
+        const auto probeFn=patcher.solveSymbol<mach_vm_address_t>(index,probeSym,address,size);patcher.clearError();
+        const auto irqFn=patcher.solveSymbol<mach_vm_address_t>(index,irqSym,address,size);patcher.clearError();
+        const bool probeCommon=probeFn==address+0x2DDF0 && irqFn==address+0x75D44 && size>0x75D50 &&
+            !memcmp(reinterpret_cast<void *>(probeFn+0x1C4),probeCache,sizeof(probeCache)) &&
+            !memcmp(reinterpret_cast<void *>(irqFn),irqEntry,sizeof(irqEntry));
+        if(probeCommon && orgDisplay13LidProbe) {
+            orgDisplay13ConnectionProbe=orgDisplay13LidProbe;
+            orgDisplay13LidProbe=reinterpret_cast<mach_vm_address_t>(wrapDisplay13ConnectionProbe);
+            display13ClamshellHookReady=true;
+        } else {
+            const bool probeKnown=probeCommon && !memcmp(reinterpret_cast<void *>(probeFn),probeEntry,sizeof(probeEntry));
+            KernelPatcher::RouteRequest probeRoute {probeSym,wrapDisplay13ConnectionProbe,orgDisplay13ConnectionProbe};
+            display13ClamshellHookReady=probeKnown && patcher.routeMultipleShort(index,&probeRoute,1,address,size);
+            patcher.clearError();
+        }
+        display13InvokeInterruptHandler=display13ClamshellHookReady ? irqFn : 0;
+    }
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13TCHooksReady",display13FBTCHooksReady);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBOutputHooksReady",display13FBOutputHooksReady);
 	display13FBGTTHooksReady=processDisplay13FramebufferGTT(patcher,index,address,size);
@@ -8916,7 +8939,6 @@ uint32_t XE::wrapBootModeCompare(void *ctl,void *fb,void *path,void *params,cons
     const auto result=selectBootMode(ctl,fb,path,params,timing,scaler);
     return (result<=1 && __atomic_load_n(&hdrRegsChained,__ATOMIC_ACQUIRE)) ? hdrRangeNeedsComplete(result!=0,path,timing) : result;
 }
-}
 
 // hwSetMode copies the proposed MSA to the path cache on a partial modeset
 // without writing it to the transcoder. Both must describe the surviving SST
@@ -10836,6 +10858,39 @@ uint32_t XE::wrapFramebufferAGDCCallback(IOService *controller,uint32_t event,un
     return result;
 }
 
+static bool display13HasNonIntelExternalDisplay(IOService *selfFB) {
+    OSDictionary *matching=IOService::serviceMatching("IOFramebuffer");
+    if(!matching)return false;
+    OSIterator *it=IOService::getMatchingServices(matching);
+    matching->release();
+    if(!it)return false;
+    bool found=false;
+    while(!found) {
+        auto *svc=OSDynamicCast(IOService,it->getNextObject());
+        if(!svc)break;
+        if(svc==selfFB || svc->metaCast("AppleIntelFramebuffer"))continue;
+        OSIterator *children=svc->getChildIterator(gIOServicePlane);
+        if(!children)continue;
+        while(!found) {
+            auto *child=OSDynamicCast(IORegistryEntry,children->getNextObject());
+            if(!child)break;
+            if(!child->metaCast("IODisplayConnect"))continue;
+            OSIterator *displays=child->getChildIterator(gIOServicePlane);
+            if(!displays)continue;
+            while(auto *disp=OSDynamicCast(IORegistryEntry,displays->getNextObject())) {
+                if(disp->metaCast("AppleDisplay") && !disp->metaCast("AppleBacklightDisplay")) {
+                    found=true;
+                    break;
+                }
+            }
+            displays->release();
+        }
+        children->release();
+    }
+    it->release();
+    return found;
+}
+
 // Install only for an optional panel. Keep the two-path and joined
 // admission calls, the global path count and getBuiltInPort unchanged.
 bool XE::processDisplay13PanelPaths(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -10928,7 +10983,42 @@ uint32_t XE::display13HasSinglePath() {
 uint32_t XE::wrapDisplay13FBEnable(IOService *fb) {
     uint64_t r[16] {1,1};adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Enable","Entry",r);
     const auto result=FunctionCast(wrapDisplay13FBEnable,callbackXE->orgDisplay13FBEnable)(fb);
+    if(!result && callbackXE->display13ClamshellHookReady && fb) {
+        auto *p=reinterpret_cast<uint8_t *>(fb);
+        const auto index=Display13FBMemory::field<uint32_t>(p,0x1DC);
+        auto *controller=Display13FBMemory::field<uint8_t *>(p,0x1D0);
+        if(index==0 && !p[0x1E2] && controller && controller[0xE55] && controller[0xE56] &&
+           controller[0xE54] && p[0x1E1]) {
+            // enableController caches closed clamshell state without taking the built-in
+            // panel offline, which makes subsequent connectionProbe calls return early.
+            controller[0xE54]=0;
+        }
+    }
     r[5]=result;adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Enable","Last",r);return result;
+}
+
+uint32_t XE::wrapDisplay13ConnectionProbe(IOService *fb) {
+    auto *p=reinterpret_cast<uint8_t *>(fb);
+    auto *controller=p ? Display13FBMemory::field<uint8_t *>(p,0x1D0) : nullptr;
+    const bool builtIn=p && controller && Display13FBMemory::field<uint32_t>(p,0x1DC)==0 &&
+        !p[0x1E2] && controller[0xE55] && controller[0xE56] &&
+        Display13FBMemory::field<uint32_t>(controller,0xD5C)>1;
+    if(builtIn && controller[0xE54] && p[0x1E1]) {
+        // Re-evaluate clamshell state if the lid was already closed while FB0 stayed online.
+        controller[0xE54]=0;
+    }
+    const auto result=FunctionCast(wrapDisplay13ConnectionProbe,callbackXE->orgDisplay13ConnectionProbe)(fb);
+    if(!result && builtIn && controller[0xE54] && p[0x1E1] &&
+       callbackXE->display13InvokeInterruptHandler && display13HasNonIntelExternalDisplay(fb)) {
+        // Intel's hasExternalDisplay only inspects its own framebuffers; honor external
+        // displays attached to a discrete GPU when closing the lid.
+        p[0x1E1]=0;
+        if(p[0x1E0]) {
+            reinterpret_cast<void (*)(void *,void *)>(callbackXE->display13InvokeInterruptHandler)(
+                controller,controller+0x130);
+        }
+    }
+    return result;
 }
 uint32_t XE::wrapAlderLakeNConnectionAttr(IOService *fb,int connection,uint32_t attribute,unsigned long *value) {
     uint64_t r[16] {1,2,0,static_cast<uint32_t>(connection),attribute};
